@@ -220,3 +220,10 @@ Aplicado en `stems_fix.py`: chequeo final a 2 ms y solo con batería; ventana ad
 - Primer intento de v6 (sin la recta): **peor que v5** (deriva de −1 a −22 ms; cortó en la 2.ª pasada). Lección: no cortar por una pasada peor sin antes corregir la deriva.
 - v6 final: tramos de −11.9 a +1.4 ms (promedio 4.9 ms) contra v5 −12.7 a +2.3 ms (promedio 6.6 ms). Mejor, pero **no llega a la meta de 5 ms**.
 - Juez golpe a golpe: 95 % ≤58 ms. En esta grabación la batería separada por Demucs es débil y ruidosa golpe a golpe: el límite actual es la **medición**, no el estiramiento.
+
+### Error conocido de Moises: el BPM y el click en otra subdivisión (15/12/2026)
+
+Bruno ya lo había avisado en otro chat y no quedó escrito: **Moises a veces da el BPM y el click en otra subdivisión del pulso.** Ejemplo: HISTERIA - Chiquitita, Moises dice 135 y el pulso real es **90** (135/90 = 3/2). Lo que manda es el BPM que dice Bruno, no el del nombre del archivo de Moises.
+Arreglo en la app: `cambiar_nivel_clicks` lleva el click de Moises al BPM indicado en relaciones 3:2, 2:3, 2:1 y 1:2, interpolando sobre los clicks y eligiendo la fase que más coincide con la batería.
+
+- 15/12/2026 HISTERIA batería: v2 (cortes por tiempo) y v3 (+37 ms global y cortes por golpe a semicorcheas/tresillos) rechazadas por Bruno: "lo arruinaste". Borradas. Queda la v1.

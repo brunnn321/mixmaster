@@ -21,6 +21,7 @@ import soundfile as sf
 from scipy.signal import butter, resample_poly, sosfiltfilt
 
 SR = 44100
+REMUESTREO = None   # (hz, 440) con --afinar-440; lo fija main
 RE_STEM = re.compile(r"-([^-]+)-[A-G][b#]? (major|minor)")   # sin ignorar mayúsculas ("LETRA")
 RE_TEMA = re.compile(r"^(.*)-[A-G][b#]? (major|minor)-")
 RE_BPM = re.compile(r"(\d+(?:\.\d+)?)bpm")
@@ -52,6 +53,8 @@ def cargar(path):
         x = np.atleast_2d(y).T.astype(np.float32)
     if sr != SR:
         x = resample_poly(x, SR, sr, axis=0).astype(np.float32)
+    if REMUESTREO:   # afinar a 440 antes de medir: el estiramiento corrige el tiempo sobre el audio ya afinado
+        x = resample_poly(x, *REMUESTREO, axis=0).astype(np.float32)
     return x
 
 
@@ -257,6 +260,34 @@ def clicks_detector(drums, bpm):
     _, beats = librosa.beat.beat_track(onset_envelope=onset, sr=SR, hop_length=256, start_bpm=bpm or 120.0,
                                        tightness=400, units="time")
     return beats
+
+
+def cambiar_nivel_clicks(clicks, bpm, env):
+    """Lleva los pulsos al BPM indicado tramo por tramo cuando están en 3:2, 2:3, 2:1 o 1:2.
+
+    HISTERIA (15/12): pulso real 90 y Moises/el modelo marcan 135 (tresillos de negra) en unas partes y
+    90 en otras. Se camina por la serie de clicks avanzando, en cada tramo, los clicks que mide un pulso;
+    la fase que gana es la que más coincide con la batería.
+    """
+    n = len(clicks)
+    if n < 8:
+        return clicks
+    d = np.diff(clicks)
+    loc = np.array([np.median(d[max(0, i - 4):i + 4]) for i in range(len(d))])
+    opciones = np.array([1.0, 1.5, 2 / 3, 2.0, 0.5])
+    k = opciones[np.argmin(np.abs(np.log((60.0 / bpm / loc)[:, None] / opciones)), axis=1)]
+    if (k == 1).all():
+        return clicks
+
+    def caminar(fase):
+        pos, out = fase, []
+        while pos <= n - 1:
+            out.append(np.interp(pos, np.arange(n), clicks))
+            pos += k[min(int(pos), len(k) - 1)]
+        return np.array(out)
+
+    print(f"  pulsos en otra subdivisión ({np.mean(k != 1) * 100:.0f} % del tema): se llevan a {bpm:g} BPM")
+    return max((caminar(f) for f in (0.0, 0.5, 1.0)), key=lambda t: ataque_erp(env, t)[1])
 
 
 def ajustar_nivel(beats, bpm):
@@ -479,6 +510,14 @@ def main():
         ms = RE_STEM.search(f.stem)
         stems[ms.group(1) if ms else f.stem] = f
     n_click = next((k for k in stems if k.lower() in CLICKS), None)
+    mh = re.search(r"(\d{3})hz", nombre) or next(   # Moises pone los Hz en cada archivo, no en la carpeta
+        (m for m in (re.search(r"(\d{3})hz", f.stem) for f in stems.values()) if m), None)
+    hz = int(mh.group(1)) if mh else 440
+    if afinar_440 and hz != 440:
+        # 15/12: pylibrb con cambio de tono corría el audio hasta 100 ms (medido); remuestrear no corre nada
+        global REMUESTREO
+        REMUESTREO = (hz, 440)
+        print(f"  afinando {hz} → 440 Hz ({1200 * np.log2(440.0 / hz):.1f} cents) al cargar")
     musicales = [k for k in stems if k != n_click]
     n_bateria = [k for k in musicales if RE_BATERIA.search(k)]
     if not musicales:
@@ -521,7 +560,18 @@ def main():
     downs = None
     if n_click:
         clicks = detectar_clicks(cargar(stems[n_click]))
-    else:
+        dur_click = sf.info(str(stems[n_click])).duration
+        dur_tema = max(sf.info(str(stems[k])).duration for k in musicales)
+        dc = np.diff(clicks) if len(clicks) > 2 else np.array([1.0])
+        # Moises falla seguido (HISTERIA 15/12): click de 60 s en un tema de 3:42 que además salta de
+        # 90 a 135 (tresillos de negra). Un click así no sirve de guía: se usa el modelo.
+        if dur_click < 0.9 * dur_tema or np.percentile(dc, 95) / np.percentile(dc, 5) > 1.3:
+            print(f"  el click de Moises no es confiable (dura {dur_click:.0f} de {dur_tema:.0f} s "
+                  f"o cambia de velocidad): se usa el modelo entrenado")
+            n_click = None
+        elif bpm:
+            clicks = cambiar_nivel_clicks(clicks, bpm, env)
+    if not n_click:
         print("  sin metrónomo: los pulsos salen del modelo entrenado (Beat This!)…")
         clicks, downs = pulsos_modelo(mezcla_in)
         if clicks is None:
@@ -536,7 +586,7 @@ def main():
         bpm = bpm_de_pulsos(clicks)
         print(f"  BPM detectado: {bpm:g}")
     elif not n_click:
-        clicks = regularizar_pulsos(ajustar_nivel(clicks, bpm))
+        clicks = regularizar_pulsos(ajustar_nivel(cambiar_nivel_clicks(clicks, bpm, env), bpm))
 
     guia, _ = ajuste_local(clicks, 8)          # el click de Moises redondea a 20 ms: se suaviza
     tiempos, confiable, off_global = medir_tiempos(env, guia)
@@ -653,14 +703,9 @@ def main():
         error, plan, d_out = mejor[:3]
         log["pasadas_peor_seccion_ms"] = errores
 
-    mh = re.search(r"(\d{3})hz", nombre)
-    hz = int(mh.group(1)) if mh else 440
     log["afinacion_hz"] = hz
-    if afinar_440 and hz != 440:
-        plan["afinar"] = 440.0 / hz
-        d_out = afinar(d_out, plan["afinar"])
+    if REMUESTREO:
         log["afinado_a_440_cents"] = round(1200 * np.log2(440.0 / hz), 1)
-        print(f"  afinando {hz} → 440 Hz ({log['afinado_a_440_cents']} cents)")
 
     # chequeo final independiente: batería de salida contra el click de salida
     env_o = envolvente(d_out)
