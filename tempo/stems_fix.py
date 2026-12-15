@@ -6,6 +6,8 @@ Uso: python stems_fix.py "<carpeta de stems, multipista o un audio>" "<carpeta s
 --compas      pulsos por compás para el acento del click y el "1" (4 por defecto; 0 = solo pulso).
 --todo-a-tempo endereza también lo que sube o baja de tempo (intros, finales, rubatos). Solo si se pide.
 --seguir      no estira: el audio queda como el original y el click y el MIDI de tempo siguen sus variaciones.
+--solo-pulso  a mano (HISTERIA 15/12): pulso fijo al BPM, corte antes de cada golpe de batería y corrido
+              al 60 % hacia la grilla; platillos y adornos quedan como se tocaron. El 1 del compás cae en 0:00.
 --fase        fija en qué pulso cae el "1" (lo usa el botón "mover el 1" de Tempo Genius).
 
 No depende de MixMaster. Necesita numpy, scipy, soundfile (lee MP3) y pylibrb (solo en modo estirar).
@@ -494,6 +496,7 @@ def main():
     # seguir al tema: no se estira nada; el click y el MIDI de tempo copian sus variaciones
     seguir = "--seguir" in sys.argv
     afinar_440 = "--afinar-440" in sys.argv
+    solo_pulso = "--solo-pulso" in sys.argv
     if len(args) < 2:
         raise SystemExit(__doc__)
     entrada, salida = Path(args[0]), Path(args[1])
@@ -542,6 +545,8 @@ def main():
         print("  sin stem de batería: se separa con Demucs (unos minutos)…")
         drums = separar_bateria(sum_stems([cargar(stems[k]) for k in musicales]))
     env = envolvente(drums)
+    if solo_pulso:
+        return cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada, salida, tema)
 
     # inicio de la música (para dejar como máximo un compás de click antes)
     inicio = None
@@ -804,6 +809,118 @@ def main():
     log["inicio_musica_salida_s"] = round(inicio + s_ini + plan["s_fin"], 3)
     (salida / "log.json").write_text(json.dumps(log, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     (salida / "REPORTE.txt").write_text(reporte(log, verif), encoding="utf-8")
+    print(f"Listo: {salida}")
+
+
+def cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada, salida, tema,
+                  fuerza=0.6, vent=0.08, pre=0.010):
+    """Método a mano de HISTERIA (15/12): el tema ya va a tempo fijo y solo hay que asentar el pulso.
+    Cortes 10 ms antes del golpe más fuerte cerca de cada pulso, corridos al 60 % hacia la grilla; lo que
+    hay entre pulsos (el balanceo) no se toca. El mismo mapa se aplica a todos los stems."""
+    import librosa
+    mono = drums.mean(axis=1)
+    if not bpm:
+        e2 = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=512)
+        bpm = round(float(np.atleast_1d(librosa.beat.beat_track(onset_envelope=e2, sr=SR, hop_length=512)[0])[0]), 2)
+        print(f"  BPM detectado: {bpm:g}")
+    T = 60.0 / bpm
+    dur = len(mono) / SR
+    env = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=128)
+    tenv = librosa.times_like(env, sr=SR, hop_length=128)
+    ons = librosa.onset.onset_detect(onset_envelope=env, sr=SR, hop_length=128, units="time")
+    fza = np.interp(ons, tenv, env)
+
+    def golpe(g):
+        k = np.flatnonzero(np.abs(ons - g) < vent)
+        return ons[k[np.argmax(fza[k])]] if len(k) else None
+    # fase del pulso: la que junta más energía de golpes, afinada con la mediana de los desvíos
+    fases = np.arange(0, T, 0.002)
+    off = fases[np.argmax([np.interp(np.arange(f, dur, T), tenv, env).sum() for f in fases])]
+    d = [o - g for g in np.arange(off, dur, T) if (o := golpe(g)) is not None]
+    off = (off + np.median(d)) % T
+    grid = np.arange(off, dur, T)
+    src, dst = [], []
+    for g in grid:
+        o = golpe(g)
+        if o is not None and (not src or o > src[-1] + 0.2):
+            src.append(o); dst.append(o + fuerza * (g - o))
+    src, dst = np.array(src), np.array(dst)
+    if len(src) < 8:
+        raise SystemExit("La batería casi no marca el pulso: no se puede cuadrar así.")
+    err_a = np.abs(src - (off + T * np.round((src - off) / T))) * 1000
+    err_d = np.abs(dst - (off + T * np.round((dst - off) / T))) * 1000
+
+    # el 1: el que se pidió, o donde más cambia el bajo (en la cumbia el bombo pega igual en todos)
+    fase = fase_forzada
+    n_bajo = next((k for k in musicales if k.lower() in ("bass", "bajo")), None)
+    if fase is None and n_comp > 0 and n_bajo:
+        b = cargar(stems[n_bajo]).mean(axis=1)
+        cr = librosa.feature.chroma_stft(y=b[::2], sr=SR // 2, hop_length=512)
+        tc = librosa.frames_to_time(np.arange(cr.shape[1]), sr=SR // 2, hop_length=512)
+        B = np.array([cr[:, (tc >= g) & (tc < g + T)].mean(1) for g in grid[:-1]])
+        B = B / (B.sum(1, keepdims=True) + 1e-9)
+        nov = np.r_[0, np.abs(np.diff(B, axis=0)).sum(1)]
+        fase = int(np.argmax([nov[i::n_comp].mean() for i in range(n_comp)]))
+    fase = (fase or 0) % max(n_comp, 1)
+    compas = T * max(n_comp, 1)
+    relleno = (compas - (off + fase * T) % compas) % compas   # silencio al principio: el 1 cae en 0:00
+
+    cs = np.r_[0.0, src - pre]
+    cd = np.r_[0.0, dst - pre] + relleno
+    cd[0] = 0.0
+
+    def mapear(y, xf_s):
+        xf = int(xf_s * SR)
+        largo = int((cd[-1] + (len(y) / SR - cs[-1])) * SR) + 1
+        out = np.zeros((largo, y.shape[1]), np.float32)
+        for i in range(len(cs)):
+            o = int(round(cd[i] * SR))
+            if i == 0:
+                a = int(round((cs[1] - cd[1]) * SR)); L = int(round(cd[1] * SR))
+            else:
+                a = int(round(cs[i] * SR))
+                L = int(round((cd[i + 1] - cd[i]) * SR)) if i + 1 < len(cs) else len(y) - a
+            seg = y[max(a, 0):a + L + xf].copy()
+            if a < 0:
+                seg = np.pad(seg, ((-a, 0), (0, 0)))
+            seg = np.pad(seg, ((0, max(0, L + xf - len(seg))), (0, 0)))
+            if i > 0:
+                seg[:xf] *= np.linspace(0, 1, xf)[:, None]
+            seg[L:] *= np.linspace(1, 0, len(seg) - L)[:, None]
+            e = min(largo, o + len(seg)); out[o:e] += seg[:e - o]
+        n_sobre = int((np.abs(out) > 1).sum())
+        return np.clip(out, -1, 1), n_sobre    # el volumen no se toca: solo lo que ya pasaba de 1.0
+
+    salida.mkdir(parents=True, exist_ok=True)
+    etiqueta = f"{bpm:g}bpm"
+    mezcla = None
+    for k in musicales:
+        y = drums if [k] == n_bateria else cargar(stems[k])
+        y, n_sobre = mapear(y, 0.004 if k in n_bateria else 0.020)   # cruce largo en lo que sostiene notas
+        if len(musicales) > 1:
+            sf.write(str(salida / f"{nombre_pista(k)} {etiqueta}.flac"), y, SR, subtype="PCM_24")
+        if mezcla is None:
+            mezcla = np.zeros((len(y), 2), np.float32) + y[:, :2]   # pistas mono o estéreo
+        else:
+            mezcla = np.pad(mezcla, ((0, max(0, len(y) - len(mezcla))), (0, 0)))
+            mezcla[:len(y)] += y[:, :2]
+        print(f"  {k} listo" + (f" ({n_sobre} muestras ya pasaban del máximo)" if n_sobre else ""))
+    pico = float(np.abs(mezcla).max())
+    if pico > 0.999:
+        mezcla *= 0.999 / pico
+    sf.write(str(salida / f"Mezcla {etiqueta}.flac"), mezcla, SR, subtype="PCM_24")
+    click_t = np.arange(0, len(mezcla) / SR, T)
+    acentos = (np.arange(len(click_t)) % n_comp == 0) if n_comp > 0 else np.zeros(len(click_t), bool)
+    sf.write(str(salida / f"Click {etiqueta}.flac"), generar_click(click_t, acentos, len(mezcla)), SR, subtype="PCM_24")
+    etiquetar_bpm(salida, etiqueta, bpm)
+    texto = (f"{tema} — {bpm:g} BPM, solo pulso (a mano)\n\n"
+             f"Golpes en el pulso: {len(src)} de {len(grid)}\n"
+             f"Antes: mediana {np.median(err_a):.1f} ms, 95 % {np.percentile(err_a, 95):.1f} ms\n"
+             f"Después: mediana {np.median(err_d):.1f} ms, 95 % {np.percentile(err_d, 95):.1f} ms\n"
+             f"El 1 del compás cae en 0:00 (silencio agregado al principio: {relleno:.2f} s).\n"
+             f"Platillos y adornos quedan como se tocaron.\n")
+    (salida / "REPORTE.txt").write_text(texto, encoding="utf-8")
+    print(texto)
     print(f"Listo: {salida}")
 
 
