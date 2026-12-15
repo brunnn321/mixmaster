@@ -8,6 +8,8 @@ Uso: python stems_fix.py "<carpeta de stems, multipista o un audio>" "<carpeta s
 --seguir      no estira: el audio queda como el original y el click y el MIDI de tempo siguen sus variaciones.
 --solo-pulso  a mano (HISTERIA 15/12): pulso fijo al BPM, corte antes de cada golpe de batería y corrido
               al 60 % hacia la grilla; platillos y adornos quedan como se tocaron. El 1 del compás cae en 0:00.
+--auto        un solo botón (Bruno 15/12): decide solo el BPM, y si el tema ya va a tempo fijo solo asienta
+              el pulso (--solo-pulso); si no, lo endereza entero (--todo-a-tempo).
 --fase        fija en qué pulso cae el "1" (lo usa el botón "mover el 1" de Tempo Genius).
 
 No depende de MixMaster. Necesita numpy, scipy, soundfile (lee MP3) y pylibrb (solo en modo estirar).
@@ -497,6 +499,7 @@ def main():
     seguir = "--seguir" in sys.argv
     afinar_440 = "--afinar-440" in sys.argv
     solo_pulso = "--solo-pulso" in sys.argv
+    auto = "--auto" in sys.argv
     if len(args) < 2:
         raise SystemExit(__doc__)
     entrada, salida = Path(args[0]), Path(args[1])
@@ -545,6 +548,11 @@ def main():
         print("  sin stem de batería: se separa con Demucs (unos minutos)…")
         drums = separar_bateria(sum_stems([cargar(stems[k]) for k in musicales]))
     env = envolvente(drums)
+    if auto:
+        fijo, bpm_a = tempo_fijo(drums, bpm)
+        print(f"  {bpm_a:g} BPM, " + ("tempo fijo: solo se asienta el pulso" if fijo else "el tempo se mueve: se endereza todo"))
+        solo_pulso, todo_a_tempo = fijo, not fijo
+        bpm = bpm or (bpm_a if fijo else None)
     if solo_pulso:
         return cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada, salida, tema)
 
@@ -810,6 +818,36 @@ def main():
     (salida / "log.json").write_text(json.dumps(log, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     (salida / "REPORTE.txt").write_text(reporte(log, verif), encoding="utf-8")
     print(f"Listo: {salida}")
+
+
+def tempo_fijo(drums, bpm=None, tol_ms=25.0):
+    """¿El tema ya va a tempo fijo? Devuelve (fijo, bpm). Sin BPM, entre el detectado y sus 2:1 y 3:2
+    elige el pulso más rápido cuyos tiempos caen en golpes casi tan fuertes como el mejor: así no se
+    queda con el 135 de Moises en una cumbia a 90 (HISTERIA) ni con la corchea."""
+    import librosa
+    mono = drums.mean(axis=1)
+    e = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=512, fmax=250)   # n_mels por defecto: con 32 el pulso no se distingue (HISTERIA)
+    t = librosa.times_like(e, sr=SR, hop_length=512)
+    if not bpm:
+        t0 = float(librosa.feature.tempo(onset_envelope=e, sr=SR, hop_length=512)[0])
+        cands = [c for c in {round(t0 * r, 2) for r in (1, 2, 0.5, 1.5, 2 / 3, 4 / 3, 0.75)} if 60 <= c <= 200]
+
+        def puntaje(c):   # con el seguidor de pulsos: una grilla fija a 90.67 se desfasa en un tema de 90
+            _, bt = librosa.beat.beat_track(onset_envelope=e, sr=SR, hop_length=512, bpm=c, tightness=400, units="time")
+            if len(bt) < 16 or abs(60 / np.median(np.diff(bt)) / c - 1) > 0.05:
+                return 0.0
+            return float(np.mean([e[(t > g - 0.035) & (t < g + 0.035)].max() for g in bt]))
+        pts = {c: puntaje(c) for c in cands}
+        tope = max(pts.values())
+        bpm = max(c for c in cands if pts[c] >= 0.9 * tope)
+    _, b = librosa.beat.beat_track(onset_envelope=e, sr=SR, hop_length=512, bpm=bpm, tightness=400, units="time")
+    i = np.arange(len(b))
+    pend, base = np.polyfit(i, b, 1)
+    res = np.abs(b - (pend * i + base)) * 1000
+    medido = 60 / pend
+    fijo = abs(medido / bpm - 1) < 0.01 and np.percentile(res, 95) < tol_ms
+    bpm = round(medido) if abs(medido - round(medido)) < 0.15 else round(medido, 2)
+    return bool(fijo), float(bpm)
 
 
 def cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada, salida, tema,
