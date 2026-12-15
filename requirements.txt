@@ -11,3 +11,5 @@ python-dotenv>=1.0.0
 # --index-url https://download.pytorch.org/whl/cpu && pip install demucs
 torch>=2.9
 demucs>=4.0
+
+mutagen>=1.47  # Tempo Genius: BPM incrustado en los FLAC

@@ -145,9 +145,12 @@ check("stems de Moises: el script termina", correr(moises, sal1))
 if sal1.exists():
     nombres = sorted(p.name for p in sal1.iterdir())
     esperados = {"Batería 120bpm.flac", "Bajo 120bpm.flac", "Mezcla 120bpm.flac", "Click 120bpm.flac",
-                 "Tempo 120bpm.mid", "REPORTE.txt", "log.json"}
+                 "REPORTE.txt", "log.json"}
     check("nombres con el BPM y reporte", esperados <= set(nombres), str(nombres))
     revisar_precision(sal1, "Batería", "120bpm")
+    from mutagen.flac import FLAC
+    check("tempo incrustado en el FLAC", FLAC(str(sal1 / "Mezcla 120bpm.flac")).get("BPM") == ["120"])
+    check("sin MIDI al estirar", not (sal1 / "Tempo 120bpm.mid").exists())
     rep = (sal1 / "REPORTE.txt").read_text(encoding="utf-8")
     check("el reporte está en palabras", "120 BPM" in rep and "Studio One" in rep, rep.splitlines()[0])
 

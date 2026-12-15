@@ -176,3 +176,47 @@ Plan de trabajo por fases: `tempo/PLAN_tempo_genius.md`.
 - La 2.ª pasada de estirar a veces empeora (Tengo Sed 6.6 → 13.2 ms); se usa la mejor. Fase 4 del plan.
 - En Te Doy Gloria el "1" de v0.5 quedó 2 tiempos corrido respecto de la versión entregada en v0.3. Bruno lo escuchó (19/10): el de v0.5 **está bien**.
 - "Afinar a 440": FUERA (Bruno 19/10: "déjalo afuera"). La opción quedó sin usar en el script.
+
+## 14/12/2026 — Amor Eterno (La Santa Cecilia, en vivo, MP3 sin stems)
+
+Entrada: un solo audio en vivo, sin click. Demucs para la batería, pulsos con Beat This!, 87 BPM, compás de 3. Inicio libre hasta 0:30, final libre desde 4:08.
+
+| Intento | Resultado (batería separada, tramos de 32 tiempos) | Qué pasó |
+|---|---|---|
+| 1 (script tal cual) | peor tramo 63 ms (1:37) y 51 ms (3:50) | Bruno: "hay partes que no entran". Antes del chequeo final el peor tramo era 43 ms; el chequeo final midió con **todos** los tiempos, también los sin batería, y movió el tema 21 ms para el lado equivocado. |
+| 2 (con los dos arreglos de abajo) | todos los tramos entre −1 y +14 ms | Pasadas: 12 → 20 → 77 → 51 ms; se usó la primera. Más pasadas no ayudaron. |
+
+Control aparte (Beat This! sobre la mezcla final contra el click): da tramos entre −69 y +23 ms (3:20 −69, 0:46 −40). No coincide con la batería separada; falta saber cuál tiene razón **de oído** (Bruno lo escucha).
+
+**Arreglos propuestos, pendientes de la aprobación de Bruno (no quedan en el script):**
+1. Chequeo final solo con los tiempos que tienen batería (`confiable`).
+2. Probar más de 2 pasadas y quedarse con la mejor (aquí no mejoró: la 1.ª fue la mejor).
+
+### Amor Eterno — versiones 3 y 4 (14/12/2026)
+
+Pedidos de Bruno en esta sesión: el tema **"cuadradito perfecto"** (todo a tempo, sin intro ni final libres), **sin el Tempo .mid** ("nunca necesito esa mierda"), el FLAC con el tempo dentro (Studio One lo muestra en "Tempo de archivo") y el cambio de tempo en el DAW lo hace él. Tuvo que usar puntos de sincronía en Studio One porque la v2 dejaba la intro libre.
+
+| Versión | Cómo | Resultado (batería, tramos de 32 tiempos) |
+|---|---|---|
+| v3 | `--todo-a-tempo` + chequeo final solo con batería | todo a tempo; 0 a 10 ms salvo **1:28–1:50 a +49 ms** |
+| v4 | igual + ventana de corrección de 9 tiempos en vez de 17 | peor 24 ms (2:56), resto 1 a 11 ms |
+| v5 | ventana de 3 tiempos + 4 pasadas (se usa la mejor) + FLAC con BPM incrustado, sin MIDI | **todos los tramos entre −13 y +2 ms**; sesgo general ~−8 ms sin corregir (umbral del chequeo final) |
+
+**Causa del tramo de 1:28 (medida en la mezcla v3 contra el click):** entre 1:12 y 1:53 la banda se adelanta de a ~2 ms por tiempo (acelerando en vivo) y la ventana de 17 tiempos lo promedia sin seguirlo. Lección para la app: en vivo con accelerando/ritardando hace falta una ventana más corta.
+
+**Regla de Bruno (14/12/2026):** en Tempo Genius importa la **precisión**, no la musicalidad: si el warp suena raro no importa, cada tiempo tiene que caer en el click.
+
+**Plan del Consejo para que la app lo haga sola y perfecto (meta: todo tramo ≤5 ms), pendiente de aprobación de Bruno:**
+1. 🟢 1 — Chequeo final con umbral de 2 ms (hoy no corrige sesgos de −8 ms) y solo con tiempos con batería.
+2. 🔵 2 — Iterar hasta converger: pasadas hasta que la peor sección deje de bajar (tope 6), quedarse con la mejor; FLAC siempre con BPM, sin MIDI.
+3. 🔵 2 — Última pasada con ventana de 1 tiempo y corrección completa sobre lo que quede.
+4. 🟡 3 — Ventana adaptativa: 3 tiempos donde el tempo cambia (accelerando/ritardando), más ancha donde la batería es débil.
+5. 🟡 3 — Juez golpe por golpe en la batería separada (no promedio de 32): reporte del peor tiempo y del 95 % de los tiempos en ms.
+
+### Amor Eterno — v6 con la app mejorada (15/12/2026)
+
+Aplicado en `stems_fix.py`: chequeo final a 2 ms y solo con batería; ventana adaptativa 3→9→17 tiempos; pasadas hasta converger (tope 8, se queda la mejor); corrimiento parejo (recta) corregido entero en cada pasada; juez golpe a golpe en el log; FLAC con BPM/TEMPO incrustado (mutagen); sin MIDI al estirar (solo en "Seguir al tema"). Prueba sintética: todo OK.
+
+- Primer intento de v6 (sin la recta): **peor que v5** (deriva de −1 a −22 ms; cortó en la 2.ª pasada). Lección: no cortar por una pasada peor sin antes corregir la deriva.
+- v6 final: tramos de −11.9 a +1.4 ms (promedio 4.9 ms) contra v5 −12.7 a +2.3 ms (promedio 6.6 ms). Mejor, pero **no llega a la meta de 5 ms**.
+- Juez golpe a golpe: 95 % ≤58 ms. En esta grabación la batería separada por Demucs es débil y ruidosa golpe a golpe: el límite actual es la **medición**, no el estiramiento.

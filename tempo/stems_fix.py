@@ -13,6 +13,7 @@ No depende de MixMaster. Necesita numpy, scipy, soundfile (lee MP3) y pylibrb (s
 import json
 import re
 import sys
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # la consola de Windows (cp1252) no acepta flechas
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +33,7 @@ TOL_TEMPO = 0.03         # tramo a tempo: ±3 % del BPM
 TOL_BPM_ESTUDIO = 0.0005  # ajuste lineal a ±0.05 %
 TOL_TERCIO = 0.001       # cada tercio a ±0.1 %
 MAX_SECCION_MS = 8.0     # ninguna sección de 24 tiempos corrida más de 8 ms
-UMBRAL_CHEQUEO_MS = 3.0  # chequeo final: si la batería queda a más de 3 ms del click, se corre todo
+UMBRAL_CHEQUEO_MS = 2.0  # chequeo final: si la batería queda a más de 2 ms del click, se corre todo (precisión antes que musicalidad, Bruno 14/12)
 
 
 # ---------- audio ----------
@@ -120,8 +121,12 @@ def ajuste_local(y, mitad):
     return val, pend
 
 
-def medir_tiempos(env, guia, ventana=8):
-    """Corrige cada tiempo de la guía promediando la batería en una ventana de 17 tiempos."""
+def medir_tiempos(env, guia, ventanas=(1, 4, 8)):
+    """Corrige cada tiempo de la guía promediando la batería alrededor de él.
+
+    Ventana adaptativa (14/12): 3 tiempos para seguir accelerandos y ritardandos; solo si ahí la batería
+    es débil se amplía a 9 y a 17 tiempos (en Amor Eterno, en vivo, 17 fijos dejaban tramos a 49 ms).
+    """
     off_global, pico_global = ataque_erp(env, guia)
     if off_global is None:
         raise SystemExit("No se encontró ataque de batería alrededor de los clicks.")
@@ -129,12 +134,13 @@ def medir_tiempos(env, guia, ventana=8):
     tiempos = np.empty(n)
     confiable = np.zeros(n, bool)
     for i in range(n):
-        lo, hi = max(0, i - ventana), min(n, i + ventana + 1)
-        off, pico = ataque_erp(env, guia[lo:hi])
-        if off is not None and pico > 0.35 * pico_global:
-            tiempos[i], confiable[i] = guia[i] + off, True
-        else:
-            tiempos[i] = guia[i] + off_global
+        tiempos[i] = guia[i] + off_global
+        for ventana in ventanas:
+            lo, hi = max(0, i - ventana), min(n, i + ventana + 1)
+            off, pico = ataque_erp(env, guia[lo:hi])
+            if off is not None and pico > 0.35 * pico_global:
+                tiempos[i], confiable[i] = guia[i] + off, True
+                break
     return tiempos, confiable, off_global
 
 
@@ -414,6 +420,19 @@ def escribir_midi(path, tiempos, indices, idx_uno, tick_uno, ppq=960, pulsos_com
     Path(path).write_bytes(cab + b"MTrk" + len(pista).to_bytes(4, "big") + bytes(pista))
 
 
+def etiquetar_bpm(salida, etiqueta, bpm):
+    """Tempo incrustado en cada FLAC (BPM y TEMPO), sin tocar el audio. Regla de Bruno (14/12)."""
+    try:
+        from mutagen.flac import FLAC
+    except ImportError:
+        print("  aviso: falta mutagen (pip install mutagen): los FLAC salen sin el tempo incrustado")
+        return
+    for f in salida.glob(f"*{etiqueta}.flac"):
+        a = FLAC(str(f))
+        a["BPM"] = a["TEMPO"] = f"{bpm:g}"
+        a.save()
+
+
 # ---------- click ----------
 
 def generar_click(tiempos, acentos, largo):
@@ -606,21 +625,33 @@ def main():
         n_in = len(drums) + int(round(s_ini * SR))
         extra = int(round((destino[-1] - (tiempos[-1] + s_ini)) * SR))
         origen = tiempos[a:z + 1] + s_ini
-        pasadas = []
-        objetivo = destino_tempo.copy()
-        for k in range(2):
+        # pasadas hasta converger (14/12): media corrección mientras mejore (la completa a veces se pasaba,
+        # Tengo Sed 6.6 → 13.2 ms); cuando deja de mejorar, una última tanda con corrección completa
+        # desde la mejor; siempre se queda la mejor pasada.
+        objetivo, paso, mejor, errores = destino_tempo.copy(), 0.5, None, []
+        for k in range(8):
             plan = {"s_ini": s_ini, "mapa": armar_mapa(origen, objetivo, n_in), "extra": extra, "s_fin": 0.0}
-            d_out = procesar(drums, plan)
-            env_o = envolvente(d_out)
+            d_k = procesar(drums, plan)
+            env_o = envolvente(d_k)
             error = peor(secciones(env_o, destino_tempo, 32, confiable[a:z + 1]))
             print(f"  pasada {k + 1}: peor sección {error:.1f} ms")
-            pasadas.append((error, plan, d_out))
-            # 2.ª pasada: medir el resultado con el mismo método robusto y corregir lo que queda
-            medidos, _, _ = medir_tiempos(env_o, destino_tempo)
-            # media corrección: la completa a veces se pasaba (Tengo Sed 6.6 → 13.2 ms)
-            objetivo = objetivo - 0.5 * (medidos - destino_tempo)
-        error, plan, d_out = min(pasadas, key=lambda p: p[0])
-        log["pasadas_peor_seccion_ms"] = [round(p[0], 1) for p in pasadas]
+            errores.append(round(error, 1))
+            if mejor is None or error < mejor[0]:
+                medidos, conf_k, _ = medir_tiempos(env_o, destino_tempo)
+                resto = medidos - destino_tempo
+                # el corrimiento parejo (recta) se mide con todos los golpes y se corrige entero; la media
+                # corrección no lo agarraba (Amor Eterno v6: de −1 a −22 ms a lo largo del tema)
+                idx = np.arange(len(resto))
+                ok = conf_k & cf_ok if (cf_ok := confiable[a:z + 1]).any() else conf_k
+                recta = np.polyval(np.polyfit(idx[ok], resto[ok], 1), idx) if ok.sum() > 8 else 0.0
+                mejor = (error, plan, d_k, objetivo, resto, recta)
+            elif paso < 1.0:
+                paso = 1.0
+            else:
+                break
+            objetivo = mejor[3] - mejor[5] - paso * (mejor[4] - mejor[5])
+        error, plan, d_out = mejor[:3]
+        log["pasadas_peor_seccion_ms"] = errores
 
     mh = re.search(r"(\d{3})hz", nombre)
     hz = int(mh.group(1)) if mh else 440
@@ -633,7 +664,8 @@ def main():
 
     # chequeo final independiente: batería de salida contra el click de salida
     env_o = envolvente(d_out)
-    off_final, _ = ataque_erp(env_o, destino[a:z + 1])
+    # solo tiempos con batería: los vacíos metían ruido y corrían todo el tema (Amor Eterno 14/12: −21 ms falsos)
+    off_final, _ = ataque_erp(env_o, destino[a:z + 1][confiable[a:z + 1]])
     if not seguir and off_final is not None and abs(off_final * 1000) > UMBRAL_CHEQUEO_MS:
         plan["s_fin"] = -off_final
         d_out = desplazar(d_out, -off_final)
@@ -643,6 +675,15 @@ def main():
     log["chequeo_final_ms"] = None if off_final is None else round(off_final * 1000, 1)
     log["verificacion_secciones_32_ms"] = verif
     print(f"  verificación por secciones de 32 tiempos (ms): {verif}")
+    # juez golpe a golpe (14/12): cada tiempo con batería contra su click (promedio de 3 golpes)
+    ds, cf = destino[a:z + 1], confiable[a:z + 1]
+    golpes = [ataque_erp(env_o, ds[max(0, i - 1):i + 2])[0] for i in range(len(ds)) if cf[i]]
+    golpes = np.abs([g for g in golpes if g is not None]) * 1000
+    if len(golpes):
+        log["golpe_a_golpe_ms"] = {"p95": round(float(np.percentile(golpes, 95)), 1),
+                                   "peor": round(float(golpes.max()), 1)}
+        print(f"  golpe a golpe: 95 % de los tiempos a ≤{log['golpe_a_golpe_ms']['p95']} ms, "
+              f"peor {log['golpe_a_golpe_ms']['peor']} ms")
 
     # avisos para el reporte
     avisos = []
@@ -711,7 +752,9 @@ def main():
         log["mezcla_bajada_db"] = round(20 * np.log10(0.999 / pico), 2)
     sf.write(str(salida / f"Mezcla {etiqueta}.flac"), mezcla, SR, subtype="PCM_24")
     sf.write(str(salida / f"Click {etiqueta}.flac"), generar_click(click_t, acentos, len(mezcla)), SR, subtype="PCM_24")
-    escribir_midi(salida / f"Tempo {etiqueta}.mid", click_t, indices, jd, K * pc * 960, pulsos_compas=pc)
+    if seguir:   # Bruno no usa el MIDI al estirar (14/12); en "Seguir al tema" es lo que mueve la grilla
+        escribir_midi(salida / f"Tempo {etiqueta}.mid", click_t, indices, jd, K * pc * 960, pulsos_compas=pc)
+    etiquetar_bpm(salida, etiqueta, bpm)
     log["desplazamiento_s"] = round(s_ini + plan["s_fin"], 4)
     log["inicio_musica_salida_s"] = round(inicio + s_ini + plan["s_fin"], 3)
     (salida / "log.json").write_text(json.dumps(log, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
@@ -761,7 +804,6 @@ def reporte(log, verif):
     else:
         lineas += [
             f"En Studio One: tempo {log['bpm']:g} BPM y arrastrar todo al compás 1.",
-            f"Si el tema tiene tramos libres, arrastrar 'Tempo {log['bpm']:g}bpm.mid' encima de la pista de tempo.",
         ]
     return "\n".join(lineas) + "\n"
 
