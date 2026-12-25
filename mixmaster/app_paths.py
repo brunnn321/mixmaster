@@ -25,3 +25,12 @@ def ensure_app_dirs() -> None:
     GENEROS_DIR.mkdir(parents=True, exist_ok=True)
     REFERENCIAS_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def guardar_json(ruta: Path, datos) -> None:
+    """Escribe el JSON en un temporal y lo cambia al final: un corte no lo deja a medias."""
+    import json
+    import os
+    tmp = Path(f"{ruta}.tmp")
+    tmp.write_text(json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, ruta)

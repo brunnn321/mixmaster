@@ -83,6 +83,9 @@ class Puente(QObject):
 
 
 class ConsolaWeb(QMainWindow):
+    HTML = HTML
+    PUENTE = Puente
+
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
@@ -105,10 +108,10 @@ class ConsolaWeb(QMainWindow):
         self.vista = QWebEngineView(self)
         self.vista.page().setBackgroundColor(QColor("#060606"))  # sin destello blanco
         self.canal = QWebChannel(self.vista.page())
-        self.puente = Puente(self)
+        self.puente = self.PUENTE(self)
         self.canal.registerObject("puente", self.puente)
         self.vista.page().setWebChannel(self.canal)
-        self.vista.load(QUrl.fromLocalFile(str(HTML)))
+        self.vista.load(QUrl.fromLocalFile(str(self.HTML)))
         self.setCentralWidget(self.vista)
 
     # ------------------------------------------------------------ utilidades

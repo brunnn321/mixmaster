@@ -8,9 +8,10 @@ from .app_paths import LOG_FILE, ensure_app_dirs
 
 def get_logger(name: str = "mixmaster") -> logging.Logger:
     """Devuelve un logger con handler a app.log (rotativo, 1 MB x 3)."""
-    logger = logging.getLogger(name)
+    # un solo escritor para toda la app: con uno por módulo, Windows no deja rotar el archivo
+    logger = logging.getLogger("mixmaster")
     if logger.handlers:
-        return logger
+        return logging.getLogger(name)
 
     ensure_app_dirs()
     logger.setLevel(logging.DEBUG)
@@ -31,4 +32,4 @@ def get_logger(name: str = "mixmaster") -> logging.Logger:
     ch.setLevel(logging.WARNING)
     logger.addHandler(ch)
 
-    return logger
+    return logging.getLogger(name)

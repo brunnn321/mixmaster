@@ -10,7 +10,7 @@ propios masters aprobados).
 import json
 from datetime import datetime
 
-from .app_paths import CONFIG_DIR
+from .app_paths import CONFIG_DIR, guardar_json
 from .logger import get_logger
 
 log = get_logger("mixmaster.learning")
@@ -23,14 +23,29 @@ def _cargar() -> dict:
         try:
             return json.loads(APRENDIZAJE_JSON.read_text(encoding="utf-8"))
         except Exception:
-            log.exception("aprendizaje.json ilegible; se ignora")
+            # se aparta: si quedara, el próximo voto escribiría encima de todo lo aprendido
+            aparte = APRENDIZAJE_JSON.with_name(f"aprendizaje_danado_{datetime.now():%Y%m%d_%H%M%S}.json")
+            APRENDIZAJE_JSON.replace(aparte)
+            log.exception("aprendizaje.json ilegible; guardado aparte en %s", aparte)
     return {}
 
 
 def _guardar(datos: dict) -> None:
     APRENDIZAJE_JSON.parent.mkdir(parents=True, exist_ok=True)
-    APRENDIZAJE_JSON.write_text(
-        json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8")
+    guardar_json(APRENDIZAJE_JSON, datos)
+
+
+def borrar_voto(archivo: str) -> None:
+    """Quita el voto dado a ese master (para cambiar de opinión)."""
+    datos = _cargar()
+    cambio = False
+    for g in datos.values():
+        for lista in ("aprobados", "rechazados"):
+            quedan = [v for v in g.get(lista, []) if v.get("archivo") != archivo]
+            if len(quedan) != len(g.get(lista, [])):
+                g[lista], cambio = quedan, True
+    if cambio:
+        _guardar(datos)
 
 
 def registrar_aprobado(genero: str, resumen: dict) -> int:
@@ -39,6 +54,7 @@ def registrar_aprobado(genero: str, resumen: dict) -> int:
     g = datos.setdefault(genero, {"aprobados": []})
     g["aprobados"].append({
         "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "archivo": resumen.get("wav"),
         "target_lufs": resumen.get("target_lufs"),
         "lufs_final": resumen.get("lufs_final"),
         "crest_final": resumen.get("crest_final"),
@@ -71,6 +87,7 @@ def registrar_rechazado(genero: str, resumen: dict) -> int:
     rechazados = g.setdefault("rechazados", [])
     rechazados.append({
         "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "archivo": resumen.get("wav"),
         "target_lufs": resumen.get("target_lufs"),
         "lufs_final": resumen.get("lufs_final"),
         "crest_final": resumen.get("crest_final"),

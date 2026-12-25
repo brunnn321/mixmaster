@@ -16,6 +16,7 @@ import json
 import re
 from pathlib import Path
 
+from .app_paths import guardar_json
 from .logger import get_logger
 
 log = get_logger("mixmaster.project")
@@ -112,8 +113,7 @@ class Project:
         cfg[clave] = valor
         try:
             self.root.mkdir(parents=True, exist_ok=True)
-            self.config_path.write_text(
-                json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            guardar_json(self.config_path, cfg)
         except Exception:
             log.exception("No se pudo guardar la config del proyecto")
 

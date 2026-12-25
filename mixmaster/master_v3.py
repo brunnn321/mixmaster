@@ -1,4 +1,4 @@
-"""Master V3 (prueba, todavía no conectada a la app). Pocas etapas, cada una con un porqué:
+"""Master V3: tercera cadena de la app (processing.config_v3). Pocas etapas, cada una con un porqué:
 
 1. Tono: solo se corrige, y poco, lo que se sale de lo normal en los discos medidos de la
    biblioteca. La referencia no manda: es otra canción, y copiarla copia sus instrumentos
@@ -20,7 +20,7 @@ from scipy import signal
 from scipy.ndimage import minimum_filter1d
 
 from .audio_analysis import espectro_suavizado, lufs_integrado, tramos_fuertes, true_peak_db
-from .processing import (F_MAX_MATCH_HZ, _aplicar_fir, _bandas_vacias, _clipper_transitorios,
+from .processing import (BANDAS_HZ, F_MAX_MATCH_HZ, _aplicar_fir, _bandas_vacias, _clipper_transitorios,
                          _curva_fir_fina, _peaking_biquad, declip_ligero)
 from .qc import problemas_mezcla
 
@@ -141,20 +141,26 @@ def subir_volumen(audio, sr, target_lufs, techo_db=-1.0, redondear=False):
     return mejor[1]
 
 
-def master_v3(mezcla, sr, ref=None, sr_ref=None, target_lufs=-10.0, techo_db=-1.0, **tono):
-    """Devuelve (master, antes_del_volumen, notas)."""
-    x, _ = declip_ligero(mezcla)
-    notas = []
+def colorear(x, sr, ref=None, sr_ref=None, **tono):
+    """Tono, zonas y compresión, sin tocar el volumen: (audio, notas, dB por banda)."""
+    notas, por_banda = [], {}
     tono.setdefault("norma", norma_biblioteca())
     if ref is not None or tono["norma"] is not None:
         f, d = curva_tono(x, sr, ref, sr_ref or sr, **tono)
         x = _aplicar_fir(x, _curva_fir_fina(f, d, sr))
+        por_banda = {b: round(float(d[(f >= lo) & (f < hi)].mean()), 1)
+                     for b, (lo, hi) in BANDAS_HZ.items() if ((f >= lo) & (f < hi)).any()}
         notas.append(f"tono: {d.min():+.1f} a {d.max():+.1f} dB")
     for zona, p in problemas_mezcla(x, sr).items():
         b, a = _peaking_biquad(p["freq"], p["corte_db"], p["q"], sr)
         x = signal.lfilter(b, a, x, axis=0)
         notas.append(f"{zona}: {p['corte_db']:+.1f} dB")
-    x = comprimir(x, sr)
+    return comprimir(x, sr), notas, por_banda
+
+
+def master_v3(mezcla, sr, ref=None, sr_ref=None, target_lufs=-10.0, techo_db=-1.0, **tono):
+    """Devuelve (master, antes_del_volumen, notas)."""
+    x, notas, _ = colorear(declip_ligero(mezcla)[0], sr, ref, sr_ref, **tono)
     return subir_volumen(x, sr, target_lufs, techo_db), x, notas
 
 

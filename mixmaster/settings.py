@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .app_paths import SETTINGS_FILE, PERFILES_DIR, APP_ROOT, ensure_app_dirs
+from .app_paths import guardar_json, SETTINGS_FILE, PERFILES_DIR, APP_ROOT, ensure_app_dirs
 from .logger import get_logger
 from .profiles import asegurar_perfiles_default, leer_genero
 
@@ -39,8 +39,7 @@ class Settings:
     def save(self) -> None:
         """Escribe settings.json de forma legible."""
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, ensure_ascii=False)
+            guardar_json(SETTINGS_FILE, self.data)
         except Exception:
             log.exception("No se pudo guardar settings.json")
 

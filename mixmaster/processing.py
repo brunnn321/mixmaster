@@ -295,6 +295,20 @@ def config_limpia(genero: str | None = None) -> dict:
     return cfg
 
 
+def config_v3(genero: str | None = None) -> dict:
+    """Config de la cadena V3 (master_v3.py): apaga las etapas de siempre; el
+    tono, la compresión y el volumen los pone `master_v3`."""
+    cfg = config_limpia(genero)
+    for etapa in ("limpio", "eq_correctivo", "resonancias", "resonancias_dinamicas",
+                  "eq_perceptual", "eq_por_seccion", "abrir_mono", "exciter_graves",
+                  "mono_bass", "transient_shaping", "bus_master", "dinamica_secciones",
+                  "densidad", "clipper"):
+        cfg.setdefault(etapa, {})["activo"] = False
+    cfg.setdefault("stems_master", {})["eq_solo_en"] = []   # corrige la mezcla entera
+    cfg["v3"] = {"activo": True}
+    return cfg
+
+
 def _aplicar_preset_genero(base: dict, genero: str | None) -> dict:
     """Aplica el master del género sobre la config base, en dos capas:
 
@@ -2183,13 +2197,14 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     # master quede en la zona de crest que Bruno aprobó (~10 dB; <6 machacado, >12 no se nota).
     auto_crest = target_lufs is None or target_lufs >= 0
     ajuste_rev = 0.0
-    revision = {k: float(v) for k, v in (revision or {}).items() if v}
+    revision = {k: float(v) for k, v in (revision or {}).items()
+                if v or k == "matching"}
     if revision:
         cfg = copy.deepcopy(cfg)
         ajuste_rev = revision.get("volumen_lu", 0.0)
         if not auto_crest:
             target_lufs = target_lufs + ajuste_rev
-        if "matching" in revision:
+        if "matching" in revision:   # 0 = nada de EQ hacia la referencia
             cfg["eq_correctivo"]["intensidad"] = min(1.0, max(0.0, revision["matching"]))
         avisar(f"Revisión pedida: {revision}")
     cfg_eq = cfg["eq_correctivo"]
@@ -2521,6 +2536,7 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
                 distancia_bandas_db[b] = round(float(np.abs(delta_sin_tope[sel]).mean()), 1) if sel.any() else 0.0
             delta = np.clip(delta_sin_tope, -tope, tope)
             delta = np.convolve(delta, [0.25, 0.5, 0.25], mode="same")  # suaviza
+            delta = delta * float(cfg_eq.get("intensidad", 1.0))
             fir_fino = _curva_fir_fina(freqs, delta, sr)
             aplicar_eq(lambda x: _aplicar_fir(x, fir_fino))
             # resumen por banda para el reporte
@@ -2551,7 +2567,7 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
                 f"(distancia media {distancia_media_db:.1f} dB/banda, peor en «{peor_banda}» "
                 f"con {distancia_bandas_db[peor_banda]:.1f} dB). En tu tanda real, distancias "
                 "así (4.6-12.8 dB/banda) sonaron \"a nada\" o \"sin cercanía a la referencia\" "
-                "pese a converger en loudness — considerá buscar una referencia más parecida "
+                "pese a converger en loudness — considera buscar una referencia más parecida "
                 "en estilo/instrumentación."
             )
             log.warning(aviso_referencia)
@@ -2610,6 +2626,16 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
                 audio, sr, transient_cant,
                 float(cfg_tr.get("fast_ms", 5.0)), float(cfg_tr.get("slow_ms", 80.0)))
 
+    v3 = cfg.get("v3", {}).get("activo", False)
+    if v3:
+        from . import master_v3
+        audio, notas, correccion = master_v3.colorear(audio, sr)
+        decisiones += notas
+        if path_referencia:   # no manda en la V3: queda anotada para compararla
+            refs = path_referencia if isinstance(path_referencia, list) else [path_referencia]
+            nombres_ref = [Path(r).name for r in refs]
+        avisar("Cadena V3: " + "; ".join(notas))
+
     # Bus (ítem 13) DESPUÉS del EQ: es no lineal, y si se aplicara antes, el
     # "mezcla - grupo + EQ(grupo)" del EQ solo en guitarras restaría unas
     # guitarras crudas de una mezcla ya comprimida y saturada.
@@ -2647,7 +2673,8 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     # Drive PROPORCIONAL: empuje moderado → densidad casi transparente; solo los
     # empujes extremos usan el drive máximo. Antes era binario (siempre 1.5).
     cfg_vc = cfg.get("volumen_por_crest", {})
-    crest_obj = float(cfg_vc.get("crest_objetivo", 10.0))
+    # "más fuerte" = menos crest: si no, la corrección de abajo deshacía el pedido
+    crest_obj = float(cfg_vc.get("crest_objetivo", 10.0)) - (ajuste_rev if auto_crest else 0.0)
     lufs_min, lufs_max = (float(x) for x in cfg_vc.get("rango_lufs", (-14.0, -6.0)))
     if auto_crest:
         # después del limitador el pico queda en el techo, así que crest ≈ techo − RMS:
@@ -2656,7 +2683,7 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
         rms0 = 20 * np.log10(np.sqrt(np.mean(audio ** 2)) + 1e-12)
         pico_final = float(cfg_lim["ceiling_dbtp"]) - 0.3
         estimado = l0 + (pico_final - crest_obj - rms0) if np.isfinite(l0) else -9.0
-        target_lufs = round(float(np.clip(estimado, lufs_min, lufs_max)) * 2) / 2 + ajuste_rev
+        target_lufs = round(float(np.clip(estimado, lufs_min, lufs_max)) * 2) / 2
         avisar(f"Volumen guiado por crest: {target_lufs:g} LUFS para dejar el crest cerca de {crest_obj:g} dB")
 
     densidad_aplicada = False
@@ -2693,8 +2720,9 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     # la tanda del 2026-08-09 (18 de 20 por debajo, media -9.33 con target -9).
     # El limitador solo toca lo que pasa el techo: si no hay nada, es un no-op.
     pre_volumen = audio.copy()  # para los medidores de limitación (ítem 14)
-    avisar(f"Limitando picos — pasada de seguridad (techo {cfg_lim['ceiling_dbtp']:g} dBTP)…")
-    audio = _limitar(audio, sr, cfg_lim)
+    if not v3:   # la V3 limita una sola vez, al subir el volumen
+        avisar(f"Limitando picos — pasada de seguridad (techo {cfg_lim['ceiling_dbtp']:g} dBTP)…")
+        audio = _limitar(audio, sr, cfg_lim)
 
     avisar(f"Normalizando a {target_lufs} LUFS (con convergencia)…")
     # 6 pasadas (antes 4): el limitador de 2 etapas reduce algo más de nivel
@@ -2709,6 +2737,8 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     # pasada anterior. Converge en 1-2 vueltas en vez de 4-6 (cada pasada del
     # limitador cuesta ~45 s en un tema largo).
     def _a_loudness(audio, target_lufs):
+        if v3:
+            return master_v3.subir_volumen(audio, sr, target_lufs, float(cfg_lim["ceiling_dbtp"]))
         perdida_prev = 0.0
         mejor: tuple[float, np.ndarray] | None = None
         for intento in range(6):
@@ -2820,7 +2850,7 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     if crest_final < 6.0:
         aviso_crest = (f"Crest final {crest_final:.1f} dB, por debajo de 6 dB. "
                        "En tus votos reales rechazaste masters así por \"machacados\" "
-                       "— considerá bajar la ganancia de entrada o aflojar el limitador.")
+                       "— considera bajar la ganancia de entrada o aflojar el limitador.")
     elif crest_final > 12.0:
         aviso_crest = (f"Crest final {crest_final:.1f} dB, por encima de 12 dB. "
                        "En tus votos reales rechazaste masters así por \"casi no noto "
@@ -2862,8 +2892,15 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
     base_nombre = f"master_{version.lower()}_{nombre_base}_{target_lufs:g}LUFS"
     if cfg.get("limpio", {}).get("activo", False):
         base_nombre += "_limpio"
-    out_wav = dir_masters / f"{base_nombre}.wav"
-    out_mp3 = dir_entregables / f"{base_nombre}.mp3"
+    if v3:
+        base_nombre += "_cadenaV3"
+    # nunca se pisa un master anterior: el segundo con el mismo nombre sale con _2, _3…
+    base_libre, n = base_nombre, 1
+    while (dir_masters / f"{base_libre}.wav").exists() or (dir_entregables / f"{base_libre}.mp3").exists():
+        n += 1
+        base_libre = f"{base_nombre}_{n}"
+    out_wav = dir_masters / f"{base_libre}.wav"
+    out_mp3 = dir_entregables / f"{base_libre}.mp3"
 
     # Dos archivos y nada más (pedido de Bruno, 2/11): WAV 48 kHz / 24 bits y MP3 320.
     avisar("Exportando WAV 48 kHz 24 bits y MP3 320…")
@@ -2959,6 +2996,7 @@ def masterizar(path_mezcla: Path | None, path_referencia: Path | None,
         "mono_bass_hz": mono_bass_hz,
         "fuente": "stems" if carpeta_stems else "mezcla",
         "genero": genero,
+        "cadena": "v3" if v3 else "limpia" if cfg.get("limpio", {}).get("activo") else "completa",
         "eq_solo_en": stems_eq if grupo_eq is not None else [],
         "balance_referencia": informe_stems.get("balance_referencia"),
         "consola_optimizada": informe_stems.get("consola_optimizada"),

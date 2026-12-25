@@ -101,16 +101,24 @@ def main() -> int:
     settings = Settings()
 
     # <herramientas>  (el instalador mini quita este bloque)
-    # Interfaz MM-01 (el mockup aprobado) a prueba: `python main.py --consola`.
-    # Sin la bandera, arranca la interfaz de siempre.
-    if "--consola" in sys.argv:
-        from mixmaster.ui.consola_web import ConsolaWeb
-        ventana = ConsolaWeb(settings)
+    # Arranca la pantalla única (estudio_web.py). `--clasica`: la ventana de pasos;
+    # `--consola`: la MM-01. Si falta el navegador interno, abre la clásica.
+    Pantalla = None
+    if "--clasica" not in sys.argv:
+        try:
+            if "--consola" in sys.argv:
+                from mixmaster.ui.consola_web import ConsolaWeb as Pantalla
+            else:
+                from mixmaster.ui.estudio_web import EstudioWeb as Pantalla
+        except ImportError:
+            log.exception("Sin Qt WebEngine: se abre la ventana clásica")
+    if Pantalla:
+        ventana = Pantalla(settings)
         if settings.get("primera_ejecucion", True):
             ejecutar_primera_configuracion(ventana.clasica, settings)
         ventana.showMaximized()
         _traer_al_frente(ventana)
-        log.info("MixMaster iniciado (interfaz MM-01)")
+        log.info("MixMaster iniciado (%s)", Pantalla.__name__)
         return app.exec()
     # </herramientas>
 

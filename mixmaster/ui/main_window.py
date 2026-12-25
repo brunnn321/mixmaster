@@ -30,7 +30,7 @@ from ..learning import (
     registrar_rechazado,
 )
 from ..logger import get_logger
-from ..processing import cargar_config_master, config_limpia, masterizar
+from ..processing import cargar_config_master, config_limpia, config_v3, masterizar
 from ..profiles import listar_referencias_genero
 from ..project import Project, abrir_proyecto, crear_proyecto, nombre_seguro
 from ..references import detectar_etiqueta_sugerida
@@ -329,6 +329,15 @@ class ParecidasWorker(QThread):
             self.terminado.emit(self.wav, [])
 
 
+class Cancelado(BaseException):
+    """Corta el master entre etapas. BaseException: los `except Exception` del motor no la tapan."""
+
+
+def config_cadena(cadena: str, genero: str) -> dict | None:
+    """Config de la cadena elegida; None = la completa."""
+    return {"limpia": config_limpia, "v3": config_v3}.get(cadena, lambda g: None)(genero)
+
+
 class MasterWorker(QThread):
     """Ejecuta el masterizado automático fuera del hilo de la UI."""
 
@@ -339,10 +348,18 @@ class MasterWorker(QThread):
     def __init__(self, mezcla, referencia, target, dir_masters, dir_entregables,
                  version, carpeta_stems=None, genero=None, revision=None, cfg=None):
         super().__init__()
+        self.cancelar = False
+        self._exportando = False
         self.cfg = cfg
         self.mezcla, self.referencia, self.target = mezcla, referencia, target
         self.dir_masters, self.dir_entregables, self.version = dir_masters, dir_entregables, version
         self.carpeta_stems, self.genero, self.revision = carpeta_stems, genero, revision
+
+    def _avance(self, msg: str):
+        self._exportando = self._exportando or msg.startswith("Exportando")
+        if self.cancelar and not self._exportando:   # al exportar ya no se corta: nada a medias
+            raise Cancelado
+        self.progreso.emit(msg)
 
     def run(self):
         """Corre el pipeline de master y emite el resumen o el error."""
@@ -351,10 +368,13 @@ class MasterWorker(QThread):
                 self.mezcla, self.referencia, self.target,
                 self.dir_masters, self.dir_entregables,
                 version=self.version, carpeta_stems=self.carpeta_stems,
-                progreso=self.progreso.emit, genero=self.genero,
+                progreso=self._avance, genero=self.genero,
                 revision=self.revision, cfg=self.cfg,
             )
             self.terminado.emit(resumen)
+        except Cancelado:
+            log.info("Master cancelado")
+            self.fallo.emit("Cancelado. No se guardó nada.")
         except Exception as e:
             log.exception("Fallo en el masterizado")
             self.fallo.emit(str(e))
@@ -462,6 +482,9 @@ class MainWindow(QMainWindow):
     FILTRO_AUDIO = ("Audio (*.wav *.mp3 *.flac *.ogg *.aiff *.aif *.m4a *.wma);;"
                     "Todos los archivos (*.*)")
 
+    CADENAS = ["completa", "limpia", "v3"]
+    trabajando = False   # lo marca la pantalla nueva mientras masteriza
+
     GUIA = [
         "PASO 1 · Carga tu audio",
         "PASO 2 · Elige referencias",
@@ -535,6 +558,8 @@ class MainWindow(QMainWindow):
 
     def _dialogo_inicio(self):
         """Al abrir: proyectos recientes (doble clic abre) o «Nuevo» (vacío)."""
+        if not self.isVisible():   # es el motor oculto de la pantalla nueva
+            return
         from .inicio_dialog import InicioDialog
         base = self.settings.ruta_proyectos
         proys = []
@@ -816,10 +841,11 @@ class MainWindow(QMainWindow):
         lay3.addWidget(self.btn_master, alignment=Qt.AlignHCenter)  # el botón más importante
         # Cadena de master: Completa (la de siempre) o Limpia (procesa poco, 21/11/2026)
         self.combo_cadena = QComboBox()
-        self.combo_cadena.addItems(["Cadena completa", "Cadena limpia"])
-        self.combo_cadena.setCurrentIndex(1 if self.settings.get("cadena") == "limpia" else 0)
+        self.combo_cadena.addItems(["Cadena completa", "Cadena limpia", "Cadena V3"])
+        self.combo_cadena.setCurrentIndex(self.CADENAS.index(self.settings.get("cadena"))
+                                          if self.settings.get("cadena") in self.CADENAS else 0)
         self.combo_cadena.currentIndexChanged.connect(
-            lambda i: self.settings.set("cadena", "limpia" if i == 1 else "completa"))
+            lambda i: self.settings.set("cadena", self.CADENAS[i]))
         lay3.addWidget(self.combo_cadena, alignment=Qt.AlignHCenter)
 
         # Panel de escucha comparada: mezcla original / master
@@ -1275,6 +1301,11 @@ class MainWindow(QMainWindow):
         self._arrancar_vigilancia_daw()
         self._status(f"Vigilando bounces en {Path(elegida).name}.")
 
+    @property
+    def ocupado(self) -> bool:
+        """Hay un trabajo de audio en marcha (en esta ventana o en la pantalla nueva)."""
+        return self.trabajando or not self.isEnabled()
+
     def _arrancar_vigilancia_daw(self):
         """Arranca (o detiene) la vigilancia según la config del proyecto."""
         carpeta = self.proyecto.carpeta_daw if self.proyecto else None
@@ -1288,7 +1319,7 @@ class MainWindow(QMainWindow):
 
     def _revisar_daw(self):
         """Avisa de bounces nuevos ya terminados de escribir."""
-        if not self._detector_daw:
+        if not self._detector_daw or self.ocupado:   # a mitad de un master no se cambia de proyecto
             return
         nuevos = self._detector_daw.revisar()
         if not nuevos:
@@ -1523,7 +1554,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "Árbol de géneros",
                 "Todavía no se exportó el árbol.\n\n"
-                "En RED-NEURONAL ejecuta:\n  python scripts/exportar_mixmaster.py")
+                "En GENEROS-MUSICALES ejecuta:\n  python scripts/exportar_mixmaster.py")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(html)))
 
@@ -2158,7 +2189,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 log.exception("No se pudo copiar %s a la carpeta del proyecto", origen)
 
-        salida = self.proyecto.dir_entregables / f"{entrada.stem}_voz.wav"
+        salida, n = self.proyecto.dir_entregables / f"{entrada.stem}_voz.wav", 1
+        while salida.exists():   # nunca se pisa la anterior
+            n += 1
+            salida = salida.with_name(f"{entrada.stem}_voz_{n}.wav")
         self.btn_master.setEnabled(False)
         self._barra_activa(True)
         self._status("Procesando voz…")
@@ -2280,8 +2314,8 @@ class MainWindow(QMainWindow):
             self.wav_activo, self.referencia, target,
             self.proyecto.dir_masters, self.proyecto.dir_entregables,
             version, carpeta_stems, self.settings.genero_activo(), revision,
-            cfg=config_limpia(self.settings.genero_activo())
-            if self.combo_cadena.currentIndex() == 1 else None)
+            cfg=config_cadena(self.CADENAS[self.combo_cadena.currentIndex()],
+                              self.settings.genero_activo()))
         self._master_worker.setParent(self)
         self._master_worker.progreso.connect(self._progreso)
         self._master_worker.terminado.connect(self._master_ok)
@@ -2515,11 +2549,16 @@ class MainWindow(QMainWindow):
         if umbral is not None and score.get("global") is not None and score["global"] < umbral:
             aviso = (f"\n\n⚠ Este master ({score['global']}%) quedó por debajo de tu "
                      f"estándar histórico (nunca aprobaste algo bajo {umbral}%).")
+        # el tercer botón hace que la X y Esc no cuenten como un "no"
         r = QMessageBox.question(
             self, "¿Master aprobado?",
             "¿Te gusta este master?\n\nSi dices Sí, la app aprende tu preferencia "
-            f"de loudness, crest, EQ y ancho estéreo.{aviso}",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            f"de loudness, crest, EQ y ancho estéreo.{aviso}\n\n"
+            "Cancelar o cerrar: no se guarda ningún voto.",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Cancel)
+        if r not in (QMessageBox.Yes, QMessageBox.No):
+            self._status("Sin voto.")
+            return
         try:
             if r == QMessageBox.Yes:
                 n = registrar_aprobado(genero, resumen)

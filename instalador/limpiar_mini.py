@@ -12,7 +12,7 @@ from pathlib import Path
 
 BLOQUE = re.compile(r"^[ \t]*# <herramientas>.*?^[ \t]*# </herramientas>[ \t]*\n", re.M | re.S)
 NOMBRES = re.compile(r"_abrir_tempo|tempo_dialog|Tempo Genius|null_test|ab_ciego|convertidor|"
-                     r"arbol_generos|consola_web|notas_dialog")
+                     r"arbol_generos|consola_web|estudio_web|notas_dialog")
 
 app = Path(sys.argv[1])
 for py in app.rglob("*.py"):
