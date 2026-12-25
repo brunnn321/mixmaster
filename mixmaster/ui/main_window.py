@@ -1614,6 +1614,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------- paso 1: fuente
 
+    @staticmethod
+    def _es_de_otra_cancion(carpeta: Path, archivo: Path) -> bool:
+        """El proyecto ya es de otro archivo que sigue existiendo (mismo nombre, otra carpeta)."""
+        if not carpeta.is_dir():
+            return False
+        mezcla = abrir_proyecto(carpeta).leer_config().get("mezcla")
+        return bool(mezcla and Path(mezcla).exists() and Path(mezcla).resolve() != archivo.resolve())
+
     def _cargar_audio_desde_path(self, path: str):
         """Carga una mezcla (de diálogo o drag&drop) y crea/reabre el proyecto.
 
@@ -1632,7 +1640,11 @@ class MainWindow(QMainWindow):
         try:
             base = self.settings.ruta_proyectos
             base.mkdir(parents=True, exist_ok=True)
-            nombre = nombre_seguro(archivo.stem) or self._nombre_proyecto_libre()
+            original = nombre = nombre_seguro(archivo.stem) or self._nombre_proyecto_libre()
+            n = 1
+            while self._es_de_otra_cancion(base / nombre, archivo):
+                n += 1
+                nombre = f"{original} {n}"
             destino = base / nombre
             proyecto = (abrir_proyecto(destino) if destino.is_dir()
                         else crear_proyecto(base, nombre))

@@ -130,6 +130,16 @@ js("$('si').click(); 0")
 esperar(lambda: js("V().voto") == 0)
 assert not json.loads(learning.APRENDIZAJE_JSON.read_text(encoding="utf-8"))["grunge"]["aprobados"]
 
+# otra canción con el mismo nombre: proyecto propio; volver a la primera reabre el suyo
+raiz = v.clasica.proyecto.root
+otra = tmp / "otra" / wav.name
+otra.parent.mkdir()
+otra.write_bytes(wav.read_bytes())
+v._cargar_rutas([str(otra)])
+assert v.clasica.proyecto.root != raiz and not v._versiones()
+v._cargar_rutas([str(wav)])
+assert v.clasica.proyecto.root == raiz and len(v._versiones()) == 3
+
 v.abrir_herramienta("clasica")                         # cerrar la ventana anterior no cierra la app
 v.clasica.close()
 assert v.isVisible() and not v.clasica.isVisible()
