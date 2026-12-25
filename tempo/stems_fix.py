@@ -32,7 +32,7 @@ RE_BPM = re.compile(r"(\d+(?:\.\d+)?)bpm")
 # batería por nombre: stem de Moises o pistas de una multipista (bombo, caja, overheads…)
 RE_BATERIA = re.compile(r"(?<![a-z])(drums?|bater[a-zí]*|kick|bombo|snare|caja|toms?|hi-?hats?|"
                         r"hats?|overheads?|oh|rooms?|perc[a-zú]*)(?![a-z])", re.I)
-CLICKS = {"metronome", "click", "metronomo", "metrónomo"}
+RE_CLICK = re.compile(r"(?<![a-z])(click|metronome|metr[oó]nomo|claqueta)(?![a-z])", re.I)   # también "Click Track"
 
 TOL_TEMPO = 0.03         # tramo a tempo: ±3 % del BPM
 TOL_BPM_ESTUDIO = 0.0005  # ajuste lineal a ±0.05 %
@@ -77,6 +77,11 @@ def desplazar(x, s):
     if n >= 0:
         return np.concatenate([np.zeros((n, x.shape[1]), x.dtype), x])
     return x[-n:]
+
+
+def alargar(x, n):
+    """Completa con silencio hasta n muestras (un stem puede terminar antes que la batería)."""
+    return x if len(x) >= n else np.pad(x, ((0, n - len(x)), (0, 0)))
 
 
 # ---------- mediciones ----------
@@ -517,7 +522,8 @@ def main():
             continue
         ms = RE_STEM.search(f.stem)
         stems[ms.group(1) if ms else f.stem] = f
-    n_click = next((k for k in stems if k.lower() in CLICKS), None)
+    clicks_pista = [k for k in stems if RE_CLICK.search(k)]
+    n_click = clicks_pista[0] if clicks_pista else None
     mh = re.search(r"(\d{3})hz", nombre) or next(   # Moises pone los Hz en cada archivo, no en la carpeta
         (m for m in (re.search(r"(\d{3})hz", f.stem) for f in stems.values()) if m), None)
     hz = int(mh.group(1)) if mh else 440
@@ -526,7 +532,7 @@ def main():
         global REMUESTREO
         REMUESTREO = (hz, 440)
         print(f"  afinando {hz} → 440 Hz ({1200 * np.log2(440.0 / hz):.1f} cents) al cargar")
-    musicales = [k for k in stems if k != n_click]
+    musicales = [k for k in stems if k not in clicks_pista]
     n_bateria = [k for k in musicales if RE_BATERIA.search(k)]
     if not musicales:
         raise SystemExit("No hay audio en la entrada.")
@@ -802,7 +808,8 @@ def main():
     etiqueta = f"{bpm:g}bpm"
     mezcla = None
     for k in musicales:
-        y = d_out if [k] == n_bateria else procesar(cargar(stems[k]), plan)
+        # al menos tan larga como la batería: el estirado reparte sobre ese largo
+        y = d_out if [k] == n_bateria else procesar(alargar(cargar(stems[k]), len(drums)), plan)
         if len(musicales) > 1:
             sf.write(str(salida / f"{nombre_pista(k)} {etiqueta}.flac"), y, SR, subtype="PCM_24")
         if mezcla is None:
@@ -828,23 +835,71 @@ def main():
     print(f"Listo: {salida}")
 
 
-def bpm_grilla(e, fr, lo=60.0, hi=200.0):
-    """BPM cuya grilla fija (mejor fase) cae en los golpes más fuertes, de 60 a 200 en pasos finos.
+def bpm_grilla(e, fr, lo=60.0, hi=200.0, ventana_s=20.0, grave=None):
+    """BPM cuya grilla fija cae en los golpes más fuertes, de 60 a 200.
     HISTERIA Estaba aquí pensando (17/12): da 90 con el doble de fuerza que 135 o 180, y 76 en la intro
-    lenta, donde el detector daba 94.3, 60.7 y 104.7."""
-    def fuerza(c):
+    lenta, donde el detector daba 94.3, 60.7 y 104.7.
+
+    25/12: se mide por ventanas de 20 s, cada una con su fase. Con el tema entero, el paso de 0.25 BPM se
+    corría hasta medio pulso y daba 62 en un tema a 120.12. Después se corrige la octava: la grilla de la
+    mitad cae solo en la caja y ganaba siempre (128 salía 64). `grave` = golpes por debajo de 250 Hz."""
+    g = e if grave is None else grave
+    # con el grave sumado: los platillos en corcheas solos hacían ganar a 60 en un tema a 90
+    suma = e / (e.mean() + 1e-9) + g / (g.mean() + 1e-9)
+    largo = min(len(e), int(ventana_s * fr))
+    inicios = np.unique(np.linspace(0, len(e) - largo, max(1, min(8, len(e) // largo))).astype(int))
+
+    def por_fase(env, c):
+        """Fuerza media por ventana y por fase de la grilla a c BPM."""
         per = 60.0 / c * fr
-        return max(e[(f + np.arange(0, len(e) - f - 1, per)).astype(int)].mean() for f in np.arange(0, per, 0.5))
-    gruesa = np.arange(lo, hi, 0.25)
-    c0 = gruesa[int(np.argmax([fuerza(c) for c in gruesa]))]
-    fina = np.arange(c0 - 0.3, c0 + 0.3, 0.02)
-    return float(fina[int(np.argmax([fuerza(c) for c in fina]))])
+        fases = np.arange(0, per, 0.5)
+        k = np.arange(max(1, int((largo - per) / per)))
+        idx = (fases[:, None] + k[None] * per).astype(int)
+        return np.array([env[i + idx].mean(axis=1) for i in inicios])
+
+    cands = np.exp(np.arange(np.log(lo), np.log(hi), 0.015 / ventana_s))   # se corre ≤ 8 ms por ventana
+    c = float(cands[int(np.argmax([por_fase(suma, c).max(axis=1).mean() for c in cands]))])
+
+    def entre_golpes(c):
+        """Fuerza de los golpes que caen justo entre los pulsos, respecto de los pulsos (0 a 1)."""
+        m = por_fase(g, c)
+        medio = m.shape[1] // 2
+        p = m.argmax(axis=1)
+        filas = np.arange(len(m))
+        cerca = [m[filas, (p + medio + d) % m.shape[1]] for d in (-2, -1, 0, 1, 2)]
+        return float(np.max(cerca, axis=0).mean() / (m[filas, p].mean() + 1e-9))
+    # confusión 3:2 (60 por 90, 135 por 90): decide el bombo, que no toca en las corcheas del platillo
+    fuerza = {x: por_fase(g, x).max(axis=1).mean() for x in (c, c * 1.5, c / 1.5) if lo <= x <= hi}
+    otro = max(fuerza, key=fuerza.get)
+    if fuerza[otro] > 1.15 * fuerza[c]:
+        c = otro
+
+    # shortcut: 150 a 200 BPM sale a la mitad (misma grilla); si hace falta, pedir el BPM en la ventana
+    while c >= 150 or c / 2 >= lo:   # se parte del pulso lento y sube solo si hay golpes en el medio
+        c /= 2
+    if c * 2 < 150 and entre_golpes(c) >= 0.4:
+        c *= 2
+    return c
+
+
+def medir_bpm(mono):
+    import librosa
+    e = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=512)
+    # energía real por debajo de 250 Hz (no en dB): en dB un platillo suave pesaba como un bombo
+    bajo = np.abs(sosfiltfilt(butter(4, 250, "lowpass", fs=SR, output="sos"), mono))
+    n = len(bajo) // 512
+    nivel = bajo[:n * 512].reshape(n, 512).mean(axis=1)
+    grave = np.maximum(np.diff(nivel, prepend=nivel[:1]), 0)
+    grave = np.pad(grave, (0, max(0, len(e) - n)))[:len(e)]
+    grave = np.convolve(grave, [0.5, 1, 0.5], "same")    # ±12 ms de margen del baterista
+    return bpm_grilla(e, SR / 512, grave=grave)
 
 
 def partir_en_silencios(stems, musicales, drums, salida, argv, min_sil=1.2, min_parte=8.0):
     """Si un silencio de la batería separa partes con tempos distintos (HISTERIA Estaba aquí pensando,
     17/12: intro a 76 y el resto a 90, silencio de 15.1 a 17.4 s), corta todos los stems en el medio del
     silencio y pone cada parte a tempo por separado; todo queda en la misma carpeta («… parte N …bpm.flac»). Devuelve True si partió."""
+    import shutil
     import subprocess
     import librosa
     mono = drums.mean(axis=1)
@@ -858,13 +913,12 @@ def partir_en_silencios(stems, musicales, drums, salida, argv, min_sil=1.2, min_
     # solo cortes con música a los dos lados: el silencio del arranque o un golpe suelto no parten
     cortes = [c for c in cortes if c - ons[0] > min_parte * SR and ons[-1] - c > min_parte * SR]
     bordes = [0] + cortes + [len(mono)]
-    partes = [(x, y) for x, y in zip(bordes[:-1], bordes[1:])]
+    partes = list(zip(bordes[:-1], bordes[1:]))
     if len(partes) < 2:
         return False
     bpms = []
     for x, y in partes:
-        eg = librosa.onset.onset_strength(y=mono[x:y], sr=SR, hop_length=512)
-        bpms.append(bpm_grilla(eg, SR / 512))
+        bpms.append(medir_bpm(mono[x:y]))
     # un break con el mismo tempo a los dos lados no parte (17/12: cortaba también en 99.8 s, 90 / 90)
     for i in range(len(partes) - 1, 0, -1):
         if max(bpms[i], bpms[i - 1]) / min(bpms[i], bpms[i - 1]) < 1.04:
@@ -879,44 +933,35 @@ def partir_en_silencios(stems, musicales, drums, salida, argv, min_sil=1.2, min_
         d = tmp / str(n)
         d.mkdir(parents=True, exist_ok=True)
         for k in musicales:   # se copian las muestras tal cual, sin procesar
-            datos, sr_k = sf.read(str(stems[k]), always_2d=True)
+            try:
+                datos, sr_k = sf.read(str(stems[k]), always_2d=True)
+            except Exception:          # M4A, WMA, AAC
+                datos, sr_k = cargar(stems[k]), SR
             r = sr_k / SR
-            sf.write(str(d / f"{stems[k].stem}.flac"), datos[int(x * r):int(y * r)], sr_k)
+            fin = int(y * r) if n < len(partes) else None   # la última parte llega hasta el final del stem
+            tramo = datos[int(x * r):fin]
+            if len(tramo):   # un stem que terminó antes no tiene nada en esta parte
+                sf.write(str(d / f"{stems[k].stem}.flac"), tramo, sr_k, subtype="PCM_24")
         extra = [a for a in argv[1:] if a.startswith("--")] + ["--parte"]
         out = tmp / f"salida {n}"
-        subprocess.run([sys.executable, "-u", argv[0], str(d), str(out), "0"] + extra, check=True)
+        if subprocess.run([sys.executable, "-u", argv[0], str(d), str(out), "0"] + extra).returncode:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise SystemExit(f"No se pudo poner a tempo la parte {n} del tema.")
         for f in out.glob("*.flac"):   # Bruno 17/12: todo en una sola carpeta, sin subcarpetas
-            pal = f.stem.split(" ", 1)
-            f.replace(salida / (f"{pal[0]} parte {n} {pal[1] if len(pal) > 1 else ''}".strip() + ".flac"))
-    import shutil
+            pista, etiqueta = f.stem.rsplit(" ", 1)
+            f.replace(salida / f"{pista} parte {n} {etiqueta}.flac")
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"Listo: {salida}")
     return True
 
 
 def tempo_fijo(drums, bpm=None, tol_ms=25.0):
-    """¿El tema ya va a tempo fijo? Devuelve (fijo, bpm). Sin BPM, entre el detectado y sus 2:1 y 3:2
-    elige el pulso más rápido cuyos tiempos caen en golpes casi tan fuertes como el mejor: así no se
-    queda con el 135 de Moises en una cumbia a 90 (HISTERIA) ni con la corchea."""
+    """¿El tema ya va a tempo fijo? Devuelve (fijo, bpm)."""
     import librosa
     mono = drums.mean(axis=1)
     e = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=512, fmax=250)   # n_mels por defecto: con 32 el pulso no se distingue (HISTERIA)
-    t = librosa.times_like(e, sr=SR, hop_length=512)
     if not bpm:
-        eg = librosa.onset.onset_strength(y=mono, sr=SR, hop_length=512)
-        bpm = bpm_grilla(eg, SR / 512)
-    if not bpm:   # (camino viejo, queda por si la grilla se quita)
-        t0 = float(librosa.feature.tempo(onset_envelope=e, sr=SR, hop_length=512)[0])
-        cands = [c for c in {round(t0 * r, 2) for r in (1, 2, 0.5, 1.5, 2 / 3, 4 / 3, 0.75)} if 60 <= c <= 200]
-
-        def puntaje(c):   # con el seguidor de pulsos: una grilla fija a 90.67 se desfasa en un tema de 90
-            _, bt = librosa.beat.beat_track(onset_envelope=e, sr=SR, hop_length=512, bpm=c, tightness=400, units="time")
-            if len(bt) < 16 or abs(60 / np.median(np.diff(bt)) / c - 1) > 0.05:
-                return 0.0
-            return float(np.mean([e[(t > g - 0.035) & (t < g + 0.035)].max() for g in bt]))
-        pts = {c: puntaje(c) for c in cands}
-        tope = max(pts.values())
-        bpm = max(c for c in cands if pts[c] >= 0.9 * tope)
+        bpm = medir_bpm(mono)
     _, b = librosa.beat.beat_track(onset_envelope=e, sr=SR, hop_length=512, bpm=bpm, tightness=400, units="time")
     i = np.arange(len(b))
     pend, base = np.polyfit(i, b, 1)
@@ -925,7 +970,10 @@ def tempo_fijo(drums, bpm=None, tol_ms=25.0):
     fijo = abs(medido / bpm - 1) < 0.01 and np.percentile(res, 95) < tol_ms
     if abs(medido / bpm - 1) < 0.01:   # el seguidor confirma: se queda su medida; si no, manda la grilla
         bpm = medido
-    bpm = round(bpm) if abs(bpm - round(bpm)) < 0.15 else round(bpm, 2)
+    # entero solo si redondear no corre la grilla más de 20 ms de punta a punta: 90.12 como 90
+    # llegaba 300 ms tarde al final de un tema de 4 minutos (25/12)
+    dur = len(mono) / SR
+    bpm = round(bpm) if abs(bpm / round(bpm) - 1) * dur < 0.02 else round(bpm, 2)
     return bool(fijo), float(bpm)
 
 
@@ -955,11 +1003,13 @@ def cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada,
     off = fases[np.argmax([np.interp(np.arange(f, dur, T), tenv, env).sum() for f in fases])]
     d = [o - g for g in np.arange(off, dur, T) if (o := golpe(g)) is not None]
     off = (off + np.median(d)) % T
+    if T - off < 0.03:   # el tema arranca justo en 0:00: ese es el primer pulso, no el siguiente
+        off -= T
     grid = np.arange(off, dur, T)
     src, dst = [], []
     for g in grid:
         o = golpe(g)
-        if o is not None and (not src or o > src[-1] + 0.2):
+        if o is not None and o > pre and (not src or o > src[-1] + 0.2):
             src.append(o); dst.append(o + fuerza * (g - o))
     src, dst = np.array(src), np.array(dst)
     if len(src) < 8:
@@ -969,7 +1019,7 @@ def cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada,
 
     # el 1: el que se pidió, o donde más cambia el bajo (en la cumbia el bombo pega igual en todos)
     fase = fase_forzada
-    n_bajo = next((k for k in musicales if k.lower() in ("bass", "bajo")), None)
+    n_bajo = next((k for k in musicales if re.search(r"(?<![a-z])(bass|bajo)(?! ?drum)", k, re.I)), None)
     if fase is None and n_comp > 0 and n_bajo:
         b = cargar(stems[n_bajo]).mean(axis=1)
         cr = librosa.feature.chroma_stft(y=b[::2], sr=SR // 2, hop_length=512)
@@ -1012,7 +1062,7 @@ def cuadrar_pulso(stems, musicales, n_bateria, drums, bpm, n_comp, fase_forzada,
     etiqueta = f"{bpm:g}bpm"
     mezcla = None
     for k in musicales:
-        y = drums if [k] == n_bateria else cargar(stems[k])
+        y = drums if [k] == n_bateria else alargar(cargar(stems[k]), len(drums))
         y, n_sobre = mapear(y, 0.004 if k in n_bateria else 0.020)   # cruce largo en lo que sostiene notas
         if len(musicales) > 1:
             sf.write(str(salida / f"{nombre_pista(k)} {etiqueta}.flac"), y, SR, subtype="PCM_24")

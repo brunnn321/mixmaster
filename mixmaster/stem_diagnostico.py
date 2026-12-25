@@ -20,6 +20,7 @@ from .audio_analysis import (
     BANDAS_HZ, _filtrar_banda, balance_bandas_db, cargar_audio, crest_factor_db,
     detectar_clipping, true_peak_db,
 )
+from .automezcla import contiene_clave
 from .logger import get_logger
 
 log = get_logger("mixmaster.stem_diagnostico")
@@ -33,14 +34,13 @@ _VOZ = ("voc", "voz", "vox", "lead vox", "coro")
 
 
 def _tipo(nombre: str) -> str:
-    n = nombre.lower()
-    if any(k in n for k in _BAJO):
+    if any(contiene_clave(nombre, k) for k in _BAJO):
         return "bajo"
-    if any(k in n for k in _BATERIA):
+    if any(contiene_clave(nombre, k) for k in _BATERIA):
         return "bateria"
-    if any(k in n for k in _GUITARRA):
+    if any(contiene_clave(nombre, k) for k in _GUITARRA):
         return "guitarra"
-    if any(k in n for k in _VOZ):
+    if any(contiene_clave(nombre, k) for k in _VOZ):
         return "voz"
     return "generico"
 

@@ -21,6 +21,7 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QFileDialog, QMainWindow
 
+from ..automezcla import listar_stems
 from ..learning import preferencias, registrar_aprobado, registrar_rechazado
 from ..logger import get_logger
 from ..processing import cargar_config_master
@@ -31,7 +32,6 @@ log = get_logger("mixmaster.ui.consola")
 
 HTML = Path(__file__).parent / "web" / "consola.html"
 FORMATOS = "Audio (*.wav *.mp3 *.flac *.aiff *.aif *.ogg *.m4a *.wma)"
-FORMATOS_STEM = (".wav", ".flac", ".aiff", ".aif")
 
 
 class Puente(QObject):
@@ -166,9 +166,9 @@ class ConsolaWeb(QMainWindow):
         if not carpeta:
             return
         carpeta = Path(carpeta)
-        stems = [p for p in carpeta.iterdir() if p.suffix.lower() in FORMATOS_STEM]
+        stems = listar_stems(carpeta)
         if not stems:
-            self.js("error", "Esa carpeta no tiene stems WAV/FLAC/AIFF.")
+            self.js("error", "Esa carpeta no tiene stems de audio.")
             return
         try:
             base = self.settings.ruta_proyectos

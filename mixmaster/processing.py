@@ -19,7 +19,7 @@ import soundfile as sf
 from scipy import signal
 
 from .app_paths import CONFIG_DIR
-from .automezcla import aplicar_pan, clasificar_rol
+from .automezcla import aplicar_pan, clasificar_rol, contiene_clave, listar_stems
 from .stem_diagnostico import _PRIORIDAD_BANDA, _cross_correlacion_maxima, _decimar_para_correlacion
 from .audio_analysis import espectro_ms, tramos_fuertes
 from .audio_analysis import (
@@ -232,7 +232,6 @@ CONFIG_MASTER_DEFAULT = {
 
 F_MAX_MATCH_HZ = 16000.0  # techo del matching tonal (ver masterizar)
 FIR_TAPS = 4097            # filtro de fase lineal para el EQ de matching
-FORMATOS_STEM = (".wav", ".flac", ".aiff", ".aif")
 
 # MP3 (MPEG-1/2/2.5) solo soporta estos sample rates.
 SR_MP3_VALIDOS = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
@@ -333,12 +332,11 @@ _PERC_CLAVES = ("kick", "bombo", "snare", "caja", "tom", "drum", "bater", "perc"
 
 def _es_percusion(nombre: str) -> bool:
     """True si el nombre del stem sugiere percusión/batería."""
-    n = nombre.lower()
-    return any(k in n for k in _PERC_CLAVES)
+    return any(contiene_clave(Path(nombre).stem, k) for k in _PERC_CLAVES)
 
 
 # Roles (automezcla.clasificar_rol) que van al bus de batería
-_ROLES_BATERIA = ("kick", "snare", "toms", "hats", "overhead", "room")
+_ROLES_BATERIA = ("bateria", "kick", "snare", "toms", "hats", "overhead", "room")
 
 
 def _rms(audio: np.ndarray) -> float:
@@ -1067,8 +1065,7 @@ def sumar_stems(carpeta: Path, mejorar_percusion: bool = True,
     del nombre del archivo. Apagados por defecto; `masterizar` los prende
     desde `stems_master` del config.
     """
-    archivos = sorted(p for p in Path(carpeta).iterdir()
-                      if p.is_file() and p.suffix.lower() in FORMATOS_STEM)
+    archivos = listar_stems(carpeta)
     if not archivos:
         raise FileNotFoundError(f"No hay stems en {carpeta}")
 
@@ -1124,8 +1121,14 @@ def sumar_stems(carpeta: Path, mejorar_percusion: bool = True,
         srs.append(sr)
         en_grupo.append(bool(claves_grupo)
                         and any(c in p.name.lower() for c in claves_grupo))
-    if len(set(srs)) > 1:
-        raise ValueError(f"Los stems tienen sample rates distintos: {sorted(set(srs))}")
+    if len(set(srs)) > 1:   # stems de programas distintos: todos a la frecuencia más alta
+        import soxr
+        alto = max(srs)
+        pistas = [p if s == alto else soxr.resample(p, s, alto, quality="VHQ")
+                  for p, s in zip(pistas, srs)]
+        if progreso:
+            progreso(f"Stems con frecuencias distintas {sorted(set(srs))}: todos a {alto} Hz")
+        srs = [alto] * len(pistas)
 
     if alinear_fase:
         hechos = _alinear_fase(pistas, roles, [p.stem for p in archivos], srs[0])

@@ -18,7 +18,28 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-FORMATOS_STEM = (".wav", ".flac", ".aiff", ".aif")
+FORMATOS_STEM = (".wav", ".flac", ".aiff", ".aif", ".mp3", ".ogg", ".m4a")
+
+# Claves que también aparecen dentro de otras palabras ("WhatsApp" tiene "hat",
+# "John" tiene "oh"): solo cuentan como palabra suelta, con plural o lado (OHL).
+_CLAVES_AMBIGUAS = {"oh", "od", "hat", "hh", "ton", "tom", "over", "sub", "ride", "sala", "bone", "horn"}
+# Click y mezcla que deja Tempo Genius junto a los stems
+_NO_ES_STEM = re.compile(r"(?<![a-z])(click|metronome|metr[oó]nomo|claqueta)(?![a-z])|^mezcla .*bpm$", re.I)
+
+
+def contiene_clave(nombre: str, clave: str) -> bool:
+    """True si el nombre del archivo nombra ese instrumento."""
+    n = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", nombre).lower()   # LeadTom → lead tom
+    if clave in _CLAVES_AMBIGUAS:
+        return re.search(rf"(?<![^\W\d_]){re.escape(clave)}[slr]?(?![^\W\d_])", n) is not None
+    return clave in n or clave in nombre.lower()
+
+
+def listar_stems(carpeta: Path) -> list[Path]:
+    """Los stems de una carpeta, sin el click ni la mezcla de Tempo Genius."""
+    return sorted(p for p in Path(carpeta).iterdir()
+                  if p.is_file() and p.suffix.lower() in FORMATOS_STEM
+                  and not _NO_ES_STEM.search(p.stem))
 
 # Normalización de nivel de ENTRADA (antes del offset por rol) — corrige
 # que dos stems del mismo rol suenen distinto en la mezcla final solo
@@ -53,11 +74,14 @@ _ROLES_CLAVES = {
     "hats": ("hh", "hihat", "hi-hat", "hat"),
     "overhead": ("over", "oh", "overhead"),
     "room": ("room", "ambiente", "sala"),
-    "percusion_mayor": ("conga", "tumba", "timbal", "tb h", "tb l"),
+    "percusion_mayor": ("conga", "tumba", "timbal", "tb h", "tb l", "perc"),
     "percusion_menor": ("bongo", "campana", "cencerro", "guiro", "shaker", "pandereta"),
     "guitarra": ("gtr", "guitar", "guitarra"),
     "teclas": ("keys", "teclado", "piano", "synth"),
     "vientos": ("tromp", "trump", "bone", "trombon", "sax", "brass", "horn"),
+    # genéricas, al final: solo si nada más específico coincidió
+    "bateria": ("drum", "bater"),   # la batería entera en un stem (Moises, Demucs)
+    "voz": ("voz", "vox", "vocal", "voice"),
 }
 
 # Nivel relativo (dB) por rol — jerarquía de mezcla estándar: batería/bajo/
@@ -67,7 +91,7 @@ _ROLES_CLAVES = {
 # igual que `_PRIORIDAD_BANDA` en stem_diagnostico.py, aplicada a nivel en
 # vez de a banda de EQ.
 NIVEL_DB = {
-    "kick": 0.0, "bajo": 0.0, "snare": 0.0,
+    "kick": 0.0, "bajo": 0.0, "snare": 0.0, "bateria": 0.0,
     "voz_principal": 2.0,
     "toms": -3.0, "percusion_mayor": -3.0,
     "guitarra": -3.0, "teclas": -3.0, "vientos": -3.0, "coros": -2.0,
@@ -132,10 +156,9 @@ def clasificar_rol(nombre: str, roles_manual: dict[str, str] | None = None) -> s
     `calcular_plan`)."""
     if roles_manual and nombre in roles_manual:
         return roles_manual[nombre]
-    n = nombre.lower()
     for rol, claves in _ROLES_CLAVES.items():
-        if any(c in n for c in claves):
-            return rol
+        if any(contiene_clave(nombre, c) for c in claves):
+            return "voz_principal" if rol == "voz" else rol
     return "generico"
 
 
@@ -168,8 +191,7 @@ def calcular_plan(carpeta: Path, roles_manual: dict[str, str] | None = None,
        "sin_clasificar": [...], "silenciosos": [...]}
     """
     carpeta = Path(carpeta)
-    paths = sorted(p for p in carpeta.iterdir()
-                   if p.is_file() and p.suffix.lower() in FORMATOS_STEM)
+    paths = listar_stems(carpeta)
     archivos = [p.stem for p in paths]
     ruta_por_nombre = {p.stem: p for p in paths}
 
@@ -196,7 +218,7 @@ def calcular_plan(carpeta: Path, roles_manual: dict[str, str] | None = None,
     sin_clasificar, silenciosos = [], []
     alterno_idx = 0
     for miembros in grupos.values():
-        es_par = len(miembros) == 2 and all(lado is not None for _, lado in miembros)
+        es_par = sorted(str(lado) for _, lado in miembros) == ["A", "B"]
         for nombre, lado in miembros:
             rol = clasificar_rol(nombre, roles_manual)
             manual = bool(roles_manual and nombre in roles_manual)

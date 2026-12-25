@@ -423,11 +423,11 @@ def main() -> int:
               all((dir_out / f).exists() for f in ["gtr_L.wav", "bass_di.wav", "OH_drums.wav"]))
         check("reporte gain_staging.txt", (proyecto.dir_analisis / "gain_staging.txt").exists())
 
-        for s in rep["stems"]:
-            audio_out, _ = sf.read(str(dir_out / s["salida"]))
-            pico = 20 * np.log10(np.max(np.abs(audio_out)))
-            check(f"pico -6 dBFS en {s['archivo']}", abs(pico - (-6.0)) < 0.2,
-                  f"pico={pico:.2f}")
+        # una sola ganancia para todos: el más fuerte a -6 y el balance intacto
+        picos = [s["pico_out_db"] for s in rep["stems"]]
+        check("el stem más fuerte queda a -6 dBFS", abs(max(picos) + 6.0) < 0.2, f"picos={picos}")
+        check("misma ganancia en todos los stems",
+              len({s["ganancia_db"] for s in rep["stems"]}) == 1)
 
         # Highpass: la gtr nivelada debe tener mucho menos 40 Hz relativo que el bajo
         from mixmaster.audio_analysis import balance_bandas_db as bandas

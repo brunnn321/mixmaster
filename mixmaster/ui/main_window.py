@@ -5,6 +5,7 @@ opcional) → PASO 3 Master final.
 """
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -1688,8 +1689,19 @@ class MainWindow(QMainWindow):
                         else crear_proyecto(base, nombre))
             self._set_proyecto(proyecto)
             proyecto.dir_stems.mkdir(parents=True, exist_ok=True)  # on-demand
+            # los stems de una carga anterior se apartan (no se borran): si quedaran,
+            # se sumarían a los nuevos
+            nuevos = {a.resolve() for a in archivos}
+            viejos = [p for p in proyecto.dir_stems.iterdir()
+                      if p.is_file() and p.resolve() not in nuevos]
+            if viejos:
+                aparte = proyecto.dir_stems / f"anteriores {datetime.now():%Y-%m-%d %H%M%S}"
+                aparte.mkdir()
+                for p in viejos:
+                    shutil.move(str(p), str(aparte / p.name))
             for a in archivos:
-                shutil.copy2(str(a), str(proyecto.dir_stems / a.name))
+                if a.resolve().parent != proyecto.dir_stems.resolve():
+                    shutil.copy2(str(a), str(proyecto.dir_stems / a.name))
         except Exception as e:
             log.exception("Error cargando stems")
             QMessageBox.critical(self, "Error", f"No se pudieron cargar los stems:\n{e}")
@@ -1720,7 +1732,9 @@ class MainWindow(QMainWindow):
         """Muestra el reporte de gain staging."""
         self._barra_activa(False)
         self.txt_resultado.append("\n" + reporte_stems_legible(reporte))
-        self._status(f"Stems listos: {len(reporte['stems'])} nivelados")
+        fallidos = len(reporte["errores"])
+        self._status(f"Stems listos: {len(reporte['stems'])} nivelados"
+                     + (f" · ⚠ {fallidos} no se pudieron leer y NO están en la mezcla" if fallidos else ""))
         if reporte["stems"]:
             self._ir(1)  # auto-avanza a referencias
         else:

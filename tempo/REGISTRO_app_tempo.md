@@ -240,3 +240,5 @@ Pedido de Bruno: respetar la intro más lenta; cortar en dos archivos. Silencio 
 - Salida: `C:\Users\bruno\Downloads\HISTERIA Estaba aqui pensando\{1 intro,2 resto}\A TEMPO\`.
 - Para la app: `--auto` no detecta el 3:2 en este tema (elige 94.3) y el modelo no saca pulsos en intros cortas.
 - **App corregida el mismo día** (`--auto`): BPM por grilla fina 60–200 (`bpm_grilla`), no el del nombre de Moises; corta sola en un hueco sin golpes ≥1.2 s cuando el tempo cambia (`partir_en_silencios`, junta partes con el mismo tempo) y deja todo en una sola carpeta («… parte N …bpm.flac», Bruno: "todo en una sola"); tramos de menos de 40 pulsos van a Solo pulso. Resultado con el mp3 entero: intro 75.52 BPM (95 % 18 ms, mejor que la mía de 31 ms), resto 90 BPM (95 % 9.1 ms, igual que la mía). Se entregó la versión de la app y se borró la mía.
+
+- 25/12/2026 **Pendiente, sin apuro** (Bruno: "mientras esté en tiempo no hay lío, pero hay que mejorarlo eventualmente"): `--auto` puede dar el doble o la mitad del BPM en ritmos muy espaciados, y de 150 BPM para arriba sale a la mitad (174 da 87). La grilla cae igual en el tiempo. Ver `bpm_grilla` en `stems_fix.py`.

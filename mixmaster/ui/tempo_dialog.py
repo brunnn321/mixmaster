@@ -63,7 +63,11 @@ class TempoDialog(QDialog):
         self._agregar([Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()])
 
     def _agregar(self, rutas):
-        self._cola += [r for r in rutas if r.is_dir()]
+        carpetas = [r for r in rutas if r.is_dir()]
+        if not carpetas:
+            self.lbl.setText("Eso es un archivo suelto: arrastra la carpeta que tiene los stems.")
+            return
+        self._cola += carpetas
         if self._proc is None:
             self._siguiente()
 
@@ -112,6 +116,7 @@ class TempoDialog(QDialog):
         self._siguiente()
 
     def closeEvent(self, event):
+        self._cola.clear()   # al cortar el actual, no arrancar el siguiente con la ventana cerrada
         if self._proc and self._proc.state() != QProcess.NotRunning:
             self._proc.kill()
             self._proc.waitForFinished(2000)

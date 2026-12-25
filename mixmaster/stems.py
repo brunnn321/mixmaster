@@ -1,6 +1,8 @@
 """Procesamiento de primera pasada de stems (v0.3 adelantada).
 
-- Gain staging: copias niveladas con picos a -6 dBFS (headroom sano).
+- Gain staging: la MISMA ganancia para todos los stems, con el pico más alto a
+  -6 dBFS. Nivelar cada uno por su lado rompía el balance de la mezcla: un shaker
+  quedaba tan fuerte como el bombo (25/12/2026).
 - Highpass conservador (12 dB/oct) según tipo de pista detectado por nombre.
 
 Los originales de 02_stems/ NUNCA se tocan: todo se escribe en
@@ -18,6 +20,7 @@ from scipy import signal
 
 from .app_paths import CONFIG_DIR
 from .audio_analysis import cargar_audio, db
+from .automezcla import contiene_clave, listar_stems
 from .logger import get_logger
 from .project import Project
 
@@ -42,8 +45,6 @@ CONFIG_DEFAULT = {
          "highpass_hz": 150},
     ],
 }
-
-FORMATOS_STEM = (".wav", ".flac", ".aiff", ".aif")
 
 
 def cargar_config_stems() -> dict:
@@ -73,45 +74,37 @@ def detectar_tipo(nombre: str, cfg: dict) -> tuple[str, float]:
     Primera regla cuyo alguna clave aparezca en el nombre (minúsculas) gana;
     sin match → sin filtro.
     """
-    nombre = nombre.lower()
+    nombre = Path(nombre).stem
     for regla in cfg.get("tipos", []):
-        if any(clave in nombre for clave in regla.get("claves", [])):
+        if any(contiene_clave(nombre, clave) for clave in regla.get("claves", [])):
             return regla.get("tipo", "?"), float(regla.get("highpass_hz", 0))
     return "otro", 0.0
 
 
-def _procesar_stem(path: Path, destino: Path, cfg: dict) -> dict:
-    """Procesa un stem: highpass según tipo + nivelación de pico. Devuelve reporte."""
-    audio, sr = cargar_audio(path)
+def _filtrar_stem(path: Path, cfg: dict) -> tuple:
+    """(audio con el highpass de su tipo, sr, tipo, highpass_hz, audio de entrada)."""
+    entrada, sr = cargar_audio(path)
     tipo, hp_hz = detectar_tipo(path.name, cfg)
-
-    pico_in = float(np.max(np.abs(audio)))
-    rms_in = float(np.sqrt(np.mean(audio ** 2)))
-
+    if hp_hz <= 0:
+        return entrada, sr, tipo, hp_hz, entrada
     # Highpass conservador (orden 2 = 12 dB/oct)
-    if hp_hz > 0:
-        sos = signal.butter(int(cfg.get("orden_filtro", 2)), hp_hz / (sr / 2),
-                            btype="highpass", output="sos")
-        audio = signal.sosfilt(sos, audio, axis=0)
+    sos = signal.butter(int(cfg.get("orden_filtro", 2)), hp_hz / (sr / 2),
+                        btype="highpass", output="sos")
+    return signal.sosfilt(sos, entrada, axis=0), sr, tipo, hp_hz, entrada
 
-    # Gain staging: pico al objetivo (por defecto -6 dBFS)
-    objetivo = 10 ** (float(cfg.get("pico_objetivo_dbfs", -6.0)) / 20)
-    pico_filtrado = float(np.max(np.abs(audio)))
-    ganancia_db = 0.0
-    if pico_filtrado > 1e-9:
-        ganancia = objetivo / pico_filtrado
-        ganancia_db = 20 * float(np.log10(ganancia))
-        audio = audio * ganancia
 
+def _procesar_stem(path: Path, destino: Path, cfg: dict, ganancia: float) -> dict:
+    """Escribe el stem filtrado con la ganancia común. Devuelve reporte."""
+    audio, sr, tipo, hp_hz, entrada = _filtrar_stem(path, cfg)
+    audio = audio * ganancia
     sf.write(str(destino), audio, sr, subtype="PCM_24")
-
     return {
         "archivo": path.name,
         "tipo": tipo,
         "highpass_hz": hp_hz,
-        "pico_in_db": round(db(pico_in), 1),
-        "rms_in_db": round(db(rms_in), 1),
-        "ganancia_db": round(ganancia_db, 1),
+        "pico_in_db": round(db(float(np.max(np.abs(entrada)))), 1),
+        "rms_in_db": round(db(float(np.sqrt(np.mean(entrada ** 2)))), 1),
+        "ganancia_db": round(20 * float(np.log10(ganancia)), 1),
         "pico_out_db": round(db(float(np.max(np.abs(audio)))), 1),
         "salida": destino.name,
     }
@@ -122,7 +115,7 @@ def reporte_stems_legible(reporte: dict) -> str:
     lineas = [
         "══ GAIN STAGING + HIGHPASS DE STEMS ══",
         f"Fecha: {reporte['fecha']}   Stems procesados: {len(reporte['stems'])}",
-        f"Objetivo de pico: {reporte['pico_objetivo_dbfs']} dBFS   Filtro: {reporte['orden_filtro'] * 6} dB/oct",
+        f"Pico del stem más fuerte: {reporte['pico_objetivo_dbfs']} dBFS   Filtro: {reporte['orden_filtro'] * 6} dB/oct",
         f"Salida: {reporte['carpeta_salida']}",
         "",
     ]
@@ -158,8 +151,7 @@ def procesar_stems(proyecto: Project, progreso=None) -> dict:
     dir_salida = proyecto.dir_stems_niveladas
     dir_salida.mkdir(parents=True, exist_ok=True)
 
-    archivos = sorted(p for p in dir_stems.iterdir()
-                      if p.is_file() and p.suffix.lower() in FORMATOS_STEM)
+    archivos = listar_stems(dir_stems)
 
     reporte = {
         "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -170,10 +162,29 @@ def procesar_stems(proyecto: Project, progreso=None) -> dict:
         "errores": [],
     }
 
+    for viejo in dir_salida.glob("*.*"):   # copias generadas antes: si quedan, se suman a la mezcla nueva
+        if viejo.is_file():
+            viejo.unlink()
+
+    # Primera pasada: el pico más alto de todos fija una sola ganancia
+    picos = {}
     for i, path in enumerate(archivos, 1):
-        avisar(f"Procesando stem {i}/{len(archivos)}: {path.name}…")
+        avisar(f"Midiendo stem {i}/{len(archivos)}: {path.name}…")
         try:
-            reporte["stems"].append(_procesar_stem(path, dir_salida / path.name, cfg))
+            picos[path] = float(np.max(np.abs(_filtrar_stem(path, cfg)[0])))
+        except Exception as e:
+            log.exception("No se pudo leer el stem %s", path.name)
+            reporte["errores"].append(f"{path.name}: {e}")
+    pico = max(picos.values(), default=0.0)
+    ganancia = 10 ** (float(cfg.get("pico_objetivo_dbfs", -6.0)) / 20) / pico if pico > 1e-9 else 1.0
+
+    repetidos = [p.stem.lower() for p in picos]
+    for i, path in enumerate(picos, 1):
+        avisar(f"Procesando stem {i}/{len(picos)}: {path.name}…")
+        # siempre .wav: es lo que busca la app para habilitar MASTER
+        base = path.stem if repetidos.count(path.stem.lower()) == 1 else path.name.replace(".", " ")
+        try:
+            reporte["stems"].append(_procesar_stem(path, dir_salida / f"{base}.wav", cfg, ganancia))
         except Exception as e:
             log.exception("Fallo procesando stem %s", path.name)
             reporte["errores"].append(f"{path.name}: {e}")
